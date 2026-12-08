@@ -136,6 +136,7 @@ export type JobParams = {
   level: Level;
   use_gpu: boolean;
   resolution?: Resolution;
+  engine?: CharacterEngine;
   /** Niveau 4 : étapes de génération (4 = modèle distillé), lumière du décor, visage refait net sur ce PC. */
   steps?: number;
   relight?: boolean;
@@ -151,7 +152,9 @@ export type JobParams = {
 };
 
 /** Niveau 4 : résolution à laquelle la personne est générée sur le Space (puis recollée sur la vidéo). */
-export type Resolution = "360p" | "480p";
+export type Resolution = "360p" | "480p" | "720p";
+/** Niveau 4 : Space ZeroGPU, ou Wan2.2-Animate sur ce PC (profil « Pleine puissance »). */
+export type CharacterEngine = "space" | "local";
 
 export type Job = {
   id: string;
@@ -264,6 +267,8 @@ export type Status = {
       gpu_s_per_block_step: Record<Resolution, number>;
       /** Personnes remplaçables par rendu : un passage GPU chacune. */
       max_people: number;
+      /** Wan sur ce PC (null si indisponible) : durée max et secondes de calcul par seconde de vidéo (4 étapes). */
+      local: { max_s: number; s_per_s: Record<"480p" | "720p", number> } | null;
     };
   };
   example_url: string;

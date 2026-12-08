@@ -1,0 +1,321 @@
+"""Niveau 4 en local : Wan2.2-Animate-14B dans ComfyUI sur ce PC (profil « Pleine puissance »), même contrat que le Space.
+
+Lancé par le worker (src/character_local.py) avec le Python de l'installation Wan (levels.character.local.root), pas
+celui de l'appli : PyTorch XPU, SAM2 et le prétraitement officiel n'y sont installés que là. Étapes, comme
+space_character/app.py : squelette de LA personne choisie (targeting.py), visage, silhouette SAM2, fond sans elle,
+puis génération par blocs de 77 images dans ComfyUI (déjà démarré), chaque bloc reprenant les 5 dernières images du
+précédent. Écrit la vidéo générée + le masque de la zone régénérée (30 i/s), et affiche sa progression sur stdout :
+« STAGE <étape> <fait> <total> », puis « RESULT <json> ».
+
+Usage : python wan_local.py <root wan> <comfy url> <extrait> <photo> <payload json> <dossier de travail> <sortie> <masque>
+"""
+from __future__ import annotations
+
+import json
+import math
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT, COMFY = Path(sys.argv[1]), sys.argv[2].rstrip("/")
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "preprocess_xpu"))
+sys.path.append(str(ROOT / "sam2"))
+sys.path.insert(0, str(REPO / "space_character"))
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+
+from human_visualization import draw_aapose_by_meta_new  # noqa: E402
+from pose2d import Pose2d  # noqa: E402
+from pose2d_utils import AAPoseMeta, load_pose_metas_from_kp2ds_seq  # noqa: E402
+from process_pipepline import ProcessPipeline  # noqa: E402
+from sam_utils import build_sam2_video_predictor  # noqa: E402
+from targeting import pick_track  # noqa: E402
+from utils import get_aug_mask, get_face_bboxes, get_frame_indices, get_mask_body_img, padding_resize, resize_by_area  # noqa: E402
+
+FPS = 30
+BLOCK = 77            # images par bloc de génération
+OVERLAP = 5           # images reprises du bloc précédent (continue_motion)
+RESOLUTIONS = {"480p": (832, 480), "720p": (1280, 720)}
+STEP_S = {"480p": 90, "720p": 480}   # durée typique d'une étape de bloc sur Arc B390 (mesurée), pour la progression
+CKPT = ROOT / "preprocess_ckpt" / "process_checkpoint"
+FFMPEG = shutil.which("ffmpeg") or str(next((Path.home() / "AppData/Local/Microsoft/WinGet/Packages").glob("*FFmpeg*/**/bin/ffmpeg.exe")))
+UNET = "Wan2_2-Animate-14B_fp8_e4m3fn_scaled_KJ.safetensors"
+LORA = "wan2.1_i2v_lora_rank64_lightx2v_4step.safetensors"
+POS = "视频中的人在做动作"
+NEG = ("色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，"
+       "多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走")
+
+
+def stage(name: str, done: int, total: int) -> None:
+    print(f"STAGE {name} {done} {total}", flush=True)
+
+
+def read_frames(path: Path, resolution: str) -> list[np.ndarray]:
+    cap, frames = cv2.VideoCapture(str(path)), []
+    fps = cap.get(cv2.CAP_PROP_FPS) or FPS
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            break
+        frames.append(f[..., ::-1].copy())
+    w, h = RESOLUTIONS[resolution]
+    idx = get_frame_indices(len(frames), fps, int(len(frames) / fps * FPS), FPS)
+    return [resize_by_area(frames[i], w * h, divisor=16) for i in idx]
+
+
+def write_rgb(path: Path, frames, crf: int = 14) -> None:
+    h, w = frames[0].shape[:2]
+    p = subprocess.Popen([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                          "-s", f"{w}x{h}", "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-preset", "veryfast",
+                          "-crf", str(crf), "-pix_fmt", "yuv420p", str(path)], stdin=subprocess.PIPE,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    for f in frames:
+        p.stdin.write(np.ascontiguousarray(f, dtype=np.uint8).tobytes())
+    p.stdin.close()
+    if p.wait() != 0:
+        raise RuntimeError("Encodage vidéo échoué")
+
+
+def read_rgb(path: Path) -> list[np.ndarray]:
+    cap, out = cv2.VideoCapture(str(path)), []
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            return out
+        out.append(f[..., ::-1].copy())
+
+
+def targeted_pose(frames, anchor: int, face_box):
+    """Squelettes de LA personne choisie (même logique que le Space)."""
+    pose2d = Pose2d(checkpoint=str(CKPT / "pose2d/vitpose_h_wholebody.onnx"),
+                    detector_checkpoint=str(CKPT / "det/yolov10m.onnx"), device="xpu")
+    images = pose2d.load_images(list(frames))
+    h, w = images[0].shape[:2]
+    candidates: list[np.ndarray] = []
+
+    def record(bboxes, shape_raw):
+        candidates[-1] = np.array([b[:5] for b in bboxes], dtype=float)
+        return 0
+
+    pose2d.detector.sorted_func = record
+    n = len(images)
+    for i, img in enumerate(images):
+        candidates.append(np.zeros((0, 5)))
+        x, shape = pose2d.detector.preprocess(img)
+        pose2d.detector(x[None], shape[None])
+        if i % 10 == 0:
+            stage("pose", i // 2, n)
+    track = pick_track(candidates, anchor, face_box)
+    if all(b is None for b in track):
+        raise RuntimeError("Aucune personne détectée dans ce passage.")
+    kp2ds = []
+    for i, (img, box) in enumerate(zip(images, track)):
+        x, center, scale = pose2d.model.preprocess(img, box)
+        kp2ds.append(pose2d.model(x[None], center[None], scale[None]))
+        if i % 10 == 0:
+            stage("pose", n // 2 + i // 2, n)
+    seen = sum(1 for c in candidates if len(c))
+    return load_pose_metas_from_kp2ds_seq(np.concatenate(kp2ds, 0), width=w, height=h), seen
+
+
+# --- ComfyUI -------------------------------------------------------------------------------------------------------
+
+def _get(path: str):
+    with urllib.request.urlopen(COMFY + path, timeout=30) as r:
+        return json.loads(r.read())
+
+
+def _post(path: str, data: dict):
+    req = urllib.request.Request(COMFY + path, json.dumps(data).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read())
+
+
+def block_graph(folder: str, w: int, h: int, steps: int, seed: int, offset: int, cont: str | None, prefix: str) -> dict:
+    def video(file):
+        return {"class_type": "LoadVideo", "inputs": {"file": f"{folder}/{file}"}}
+
+    def frames(node):
+        return {"class_type": "GetVideoComponents", "inputs": {"video": [node, 0]}}
+
+    anim = {"positive": ["pos", 0], "negative": ["neg", 0], "vae": ["vae", 0], "width": w, "height": h, "length": BLOCK,
+            "batch_size": 1, "clip_vision_output": ["cve", 0], "reference_image": ["ref", 0], "face_video": ["face", 0],
+            "pose_video": ["pose", 0], "background_video": ["bg", 0], "character_mask": ["mask", 0],
+            "continue_motion_max_frames": OVERLAP, "video_frame_offset": offset}
+    g = {
+        "unet": {"class_type": "UNETLoader", "inputs": {"unet_name": UNET, "weight_dtype": "default"}},
+        "lora": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["unet", 0], "lora_name": LORA, "strength_model": 1.0}},
+        "shift": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["lora", 0], "shift": 5.0}},
+        "clip": {"class_type": "CLIPLoader", "inputs": {"clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors", "type": "wan", "device": "default"}},
+        "pos": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["clip", 0], "text": POS}},
+        "neg": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["clip", 0], "text": NEG}},
+        "vae": {"class_type": "VAELoader", "inputs": {"vae_name": "wan_2.1_vae.safetensors"}},
+        "cvl": {"class_type": "CLIPVisionLoader", "inputs": {"clip_name": "clip_vision_h.safetensors"}},
+        "ref": {"class_type": "LoadImage", "inputs": {"image": f"{folder}/src_ref.png"}},
+        "cve": {"class_type": "CLIPVisionEncode", "inputs": {"clip_vision": ["cvl", 0], "image": ["ref", 0], "crop": "none"}},
+        "vpose": video("src_pose.mp4"), "pose": frames("vpose"),
+        "vface": video("src_face.mp4"), "face": frames("vface"),
+        "vbg": video("src_bg.mp4"), "bg": frames("vbg"),
+        "vmask": video("src_mask.mp4"), "maskimg": frames("vmask"),
+        "mask": {"class_type": "ImageToMask", "inputs": {"image": ["maskimg", 0], "channel": "red"}},
+        "anim": {"class_type": "WanAnimateToVideo", "inputs": anim},
+        "ks": {"class_type": "KSampler", "inputs": {"model": ["shift", 0], "seed": seed, "steps": steps, "cfg": 1.0,
+                                                   "sampler_name": "euler", "scheduler": "simple", "positive": ["anim", 0],
+                                                   "negative": ["anim", 1], "latent_image": ["anim", 2], "denoise": 1.0}},
+        "trim": {"class_type": "TrimVideoLatent", "inputs": {"samples": ["ks", 0], "trim_amount": ["anim", 3]}},
+        "dec": {"class_type": "VAEDecode", "inputs": {"samples": ["trim", 0], "vae": ["vae", 0]}},
+        "mk": {"class_type": "CreateVideo", "inputs": {"images": ["dec", 0], "fps": float(FPS)}},
+        "save": {"class_type": "SaveVideo", "inputs": {"video": ["mk", 0], "filename_prefix": prefix, "format": "mp4", "codec": "h264"}},
+    }
+    if cont:
+        g["vcont"], g["cont"] = video(cont), frames("vcont")
+        anim["continue_motion"] = ["cont", 0]
+    return g
+
+
+def run_block(graph: dict, on_step) -> Path:
+    pid = _post("/prompt", {"prompt": graph})["prompt_id"]
+    while True:
+        time.sleep(2)
+        hist = _get(f"/history/{pid}").get(pid)
+        if hist:
+            status = hist.get("status", {})
+            if status.get("status_str") == "error":
+                err = next((m[1] for m in status.get("messages", []) if m[0] == "execution_error"), {})
+                raise RuntimeError(f"ComfyUI : {err.get('exception_message', 'erreur inconnue').strip()}")
+            if status.get("completed"):
+                # Les vidéos chargées (LoadVideo) figurent aussi dans les sorties : seule celle écrite compte.
+                files = [f for out in hist.get("outputs", {}).values() for f in out.get("images", []) + out.get("videos", [])
+                         if f.get("type") == "output"]
+                if not files:
+                    raise RuntimeError("ComfyUI n'a pas écrit de vidéo")
+                f = files[0]
+                return ROOT / "ComfyUI" / "output" / f.get("subfolder", "") / f["filename"]
+        queue = _get("/queue")
+        running = queue.get("queue_running", [])
+        on_step(bool(running))
+
+
+def main() -> None:
+    clip, ref, payload, work = Path(sys.argv[3]), Path(sys.argv[4]), json.loads(sys.argv[5]), Path(sys.argv[6])
+    out_video, out_mask = Path(sys.argv[7]), Path(sys.argv[8])
+    work.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    resolution = payload.get("resolution", "480p")
+    if resolution not in RESOLUTIONS:
+        raise RuntimeError(f"Résolution inconnue : {resolution}")
+    steps, seed = int(payload.get("steps", 4)), int(payload.get("seed", 42))
+    w_len, h_len = (int(v) for v in (payload.get("mask_grid") or [1, 1]))
+
+    frames = read_frames(clip, resolution)
+    h, w = frames[0].shape[:2]
+    prep = work / "prep.json"
+    if prep.is_file():      # reprise après un plantage : prétraitement déjà fait, on passe aux blocs
+        seen = json.loads(prep.read_text())["seen"]
+        mask_frames = read_rgb(work / "src_mask.mp4")
+    else:
+        seen, mask_frames = preprocess(frames, payload, work, ref, w_len, h_len)
+        prep.write_text(json.dumps({"seen": seen}))
+    generate(frames, mask_frames, seen, work, w, h, steps, seed, resolution, out_video, out_mask, t0)
+
+
+def preprocess(frames, payload, work: Path, ref: Path, w_len: int, h_len: int):
+    h, w = frames[0].shape[:2]
+    anchor = min(len(frames) - 1, round(float(payload["t"]) * FPS))
+    x1, y1, x2, y2 = payload["box"]
+    metas, seen = targeted_pose(frames, anchor, (x1 * w, y1 * h, x2 * w, y2 * h))
+    faces, last = [], None
+    for idx, meta in enumerate(metas):
+        fx1, fx2, fy1, fy2 = get_face_bboxes(meta["keypoints_face"][:, :2], scale=1.3, image_shape=(h, w))
+        crop = frames[idx][fy1:fy2, fx1:fx2]
+        last = cv2.resize(crop, (512, 512)) if crop.size else (last if last is not None else np.zeros((512, 512, 3), np.uint8))
+        faces.append(last)
+    refer = cv2.imread(str(ref))
+    if refer is None:
+        raise RuntimeError("Photo de la personne illisible.")
+    cv2.imwrite(str(work / "src_ref.png"), padding_resize(refer, h, w))
+    blank = np.zeros((h, w, 3), np.uint8)
+    poses = [draw_aapose_by_meta_new(blank.copy(), AAPoseMeta.from_humanapi_meta(m)) for m in metas]
+
+    stage("mask", 0, 1)
+    masker = ProcessPipeline.__new__(ProcessPipeline)
+    masker.predictor = build_sam2_video_predictor("sam2_hiera_l.yaml", str(CKPT / "sam2/sam2_hiera_large.pt"), device="xpu")
+    masker.predictor.fill_hole_area = 0
+    masks = masker.get_mask(frames, 400, metas)
+    del masker
+    torch.xpu.empty_cache()
+    bgs, augs = [], []
+    aug = np.zeros((h, w), np.uint8)
+    for frame, mask in zip(frames, masks):
+        _, body = get_mask_body_img(frame, mask, iterations=3, k=7)
+        if body.any():
+            try:
+                aug = get_aug_mask(body.copy(), w_len=w_len, h_len=h_len)
+            except ValueError:
+                aug = get_aug_mask(body, w_len=1, h_len=1)
+        bgs.append(frame * (1 - aug[:, :, None]))
+        augs.append(aug)
+    mask_frames = [np.repeat((m * 255)[:, :, None], 3, axis=2) for m in augs]
+    for name, seq in (("src_face", faces), ("src_pose", poses), ("src_bg", bgs), ("src_mask", mask_frames)):
+        write_rgb(work / f"{name}.mp4", seq)
+    stage("mask", 1, 1)
+    return seen, mask_frames
+
+
+def generate(frames, mask_frames, seen, work: Path, w, h, steps, seed, resolution, out_video, out_mask, t0) -> None:
+    """Génération par blocs (dossier d'entrée de ComfyUI : il ne lit que là). Chaque bloc fini est gardé dans le
+    dossier de travail : après un plantage de la carte, la relance reprend au bloc suivant."""
+    folder = f"faceswap_{work.name}"
+    inp = ROOT / "ComfyUI" / "input" / folder
+    shutil.rmtree(inp, ignore_errors=True)
+    shutil.copytree(work, inp)
+    n = len(frames)
+    blocks = 1 + max(0, math.ceil((n - BLOCK) / (BLOCK - OVERLAP)))
+    total = blocks * steps
+    generated: list[np.ndarray] = []
+    for b in range(blocks):
+        done_block = work / f"block_{b}.mp4"
+        if done_block.is_file():
+            new = read_rgb(done_block)
+            generated += new[OVERLAP:] if b else new
+            continue
+        cont = None
+        if generated:
+            write_rgb(inp / f"cont_{b}.mp4", generated[-OVERLAP:], crf=10)
+            cont = f"cont_{b}.mp4"
+        ticks = [0]
+
+        def on_step(running: bool, b=b, ticks=ticks) -> None:         # pas de progression fine : estimation au fil du temps
+            ticks[0] += 1
+            stage("generate", min(total - 1, b * steps + min(steps - 1, ticks[0] // 30)), total)
+
+        stage("generate", b * steps, total)
+        path = run_block(block_graph(folder, w, h, steps, seed, len(generated), cont, f"faceswap/{work.name}_b{b}"), on_step)
+        shutil.move(str(path), done_block)
+        new = read_rgb(done_block)
+        generated += new[OVERLAP:] if cont else new
+    stage("generate", total, total)
+    generated = generated[:n]
+    write_rgb(out_video, generated)
+    write_rgb(out_mask, mask_frames[:len(generated)])
+    shutil.rmtree(inp, ignore_errors=True)
+
+    warnings = []
+    if seen < 0.8 * n:
+        warnings.append(f"Personne non détectée sur {n - seen}/{n} images : sa dernière position connue a été gardée.")
+    print("RESULT " + json.dumps({"frames": len(generated), "width": w, "height": h, "blocks": blocks, "steps": steps,
+                                  "resolution": resolution, "warnings": warnings, "gpu_seconds": round(time.time() - t0, 1)}), flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:  # message lisible pour l'appli
+        print(f"ERROR {exc}", flush=True)
+        raise

@@ -52,7 +52,20 @@ def character_status() -> dict:
                       for res in ("360p", "480p")}
     return {"configured": character_configured(), "space": db.get_meta("zerogpu_character_space") or None,
             "max_s": float(ccfg.get("max_s", 10)), "steps": int(ccfg.get("steps", 4)),
-            "gpu_s_per_block_step": per_block_step, "max_people": int(ccfg.get("max_people", 2))}
+            "gpu_s_per_block_step": per_block_step, "max_people": int(ccfg.get("max_people", 2)),
+            "local": character_local_status()}
+
+
+def character_local_status() -> dict | None:
+    """Wan sur ce PC (profil « Pleine puissance ») : disponible ? + secondes de calcul par seconde de vidéo (4 étapes)."""
+    from src import character_local
+
+    if not character_local.available():
+        return None
+    local = load_config().get("levels", {}).get(CHARACTER, {}).get("local") or {}
+    return {"max_s": float(local.get("max_s", 30)),
+            "s_per_s": {res: float(db.get_meta(f"character_local_s_per_s:{res}") or character_local.DEFAULT_S_PER_S[res])
+                        for res in character_local.RESOLUTIONS}}
 
 
 def levels_status(available: tuple[str, ...]) -> dict:

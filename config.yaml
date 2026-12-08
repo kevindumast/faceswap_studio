@@ -28,6 +28,9 @@ profiles:
           device: gpu                 # générateur LivePortrait sur la carte (~3× plus rapide que le processeur)
           split_gpu_work: true        # gardé : la carte Arc affiche aussi l'écran, un gros bloc trop long ferait clignoter
           sec_per_frame_gpu: 3.0      # estimation, recalée après le 1er rendu
+        character:
+          local:
+            enabled: true             # niveau 4 aussi sur ce PC (Wan2.2-Animate dans ComfyUI), au choix avec le Space
       render:
         restore_device: gpu           # option « netteté » sur la carte : la mémoire partagée suffit largement
         default_sec_per_frame: 1.0    # estimation CPU (16 cœurs) avant le premier rendu mesuré
@@ -112,6 +115,12 @@ levels:
       360p: 16
       480p: 36
     feather: 0.015              # adoucissement du bord de la zone recollée (fraction de la hauteur)
+    local:                      # moteur local (ComfyUI + PyTorch XPU, installé hors du dépôt) ; activé par profil
+      enabled: false
+      root: C:/Users/DevPrimaval/Documents/wan_test   # .venv + ComfyUI + poids + prétraitement (voir DEMARRAGE.md)
+      port: 8188
+      retries: 3                # relances de ComfyUI après un plantage de la carte (reprise au bloc interrompu)
+      max_s: 30                 # durée maximale d'un extrait (≈ 15 min par seconde en 720p)
 
 segment:
   min_s: 0.5            # la recherche des visages du passage (étape Visages) demande au moins 0,5 s

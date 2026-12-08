@@ -101,6 +101,19 @@ Un compte gratuit peut héberger ces 2 Spaces ; ils partagent le même jeton, la
   associée à l'étape Visages.
 - Après une longue inactivité, le Space s'endort : le premier rendu suivant attend qu'il recharge son modèle.
 
+### Niveau 4 sur ce PC (profil « Pleine puissance »)
+
+Sur le PC Core Ultra + Arc (64 Go), Wan2.2-Animate tourne aussi en local, sans quota, en **480p ou 720p** : à l'étape
+Rendu, « Où générer la personne » → « Sur ce PC ». C'est long (mesuré : ≈ 4 min par seconde de vidéo en 480p, ≈ 15 min
+en 720p), donc fait pour tourner la nuit : les rendus lancés s'enchaînent, et si la carte décroche (DEVICE_LOST),
+ComfyUI est relancé et le calcul reprend au bloc de 77 images interrompu. Worker redémarré : le rendu repart tout seul.
+
+- L'installation Wan (ComfyUI + PyTorch XPU, ~45 Go de modèles, prétraitement) vit hors du dépôt, dans le dossier
+  `levels.character.local.root` de config.yaml (`C:\Users\DevPrimaval\Documents\wan_test`). L'appli lance
+  `scripts\wan_local.py` avec le Python de ce dossier, et démarre/arrête ComfyUI elle-même (journal : `data\comfyui.log`).
+- Avant un rendu de nuit : mise en veille de Windows sur « Jamais », fichier d'échange géré par le système (la carte
+  utilise la RAM : jusqu'à ~70 Go en 720p), et pas d'autre appli gourmande ouverte.
+
 ## Arrêter
 
 `Ctrl + C` dans chaque terminal (ou fermer les fenêtres).

@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowLeft, ArrowRight, Check, Clapperboard, Cpu, Download, Film, Loader2, Pause, Play, RotateCcw, ScanSearch, Scissors, Sparkle, Sparkles, Wand2, X, Zap } from "lucide-react";
 import { useEffect, useState } from "react";
-import { ApiError, api, type Job, type JobParams, type Level, type Mapping, type Resolution, type Status, type Video } from "../lib/api";
+import { ApiError, api, type Job, type JobParams, type Level, type Mapping, type CharacterEngine, type Resolution, type Status, type Video } from "../lib/api";
 import { levelInfo } from "../lib/levels";
 import { faceIndex, styleOf } from "../lib/people";
 import { cappedFps, clockAt, duration, renderSpeed, seconds, timecode } from "../lib/time";
@@ -116,20 +116,30 @@ function Setup(p: Props) {
   const isCharacter = p.level === "character";
   const character = p.status?.gpu.character;
   // 480p par défaut (compte PRO : 40 min/jour) ; 360p si le compte est gratuit (5 min/jour).
-  const [resolution, setResolution] = useState<Resolution>(() => (p.status?.gpu.pro === false ? "360p" : "480p"));
+  // Profil « Pleine puissance » : Wan tourne aussi sur ce PC (sans quota, mais long), proposé d'office.
+  const localWan = character?.local ?? null;
+  const [engine, setEngine] = useState<CharacterEngine>(() => (localWan ? "local" : "space"));
+  const onLocal = isCharacter && engine === "local" && !!localWan;
+  const [resolution, setResolution] = useState<Resolution>(() =>
+    localWan ? "720p" : p.status?.gpu.pro === false ? "360p" : "480p",
+  );
+  const pickEngine = (e: CharacterEngine) => {
+    setEngine(e);
+    setResolution(e === "local" ? "720p" : p.status?.gpu.pro === false ? "360p" : "480p");
+  };
   const [steps, setSteps] = useState(() => character?.steps ?? 4);
   // Lumière du décor sur la personne : plus intégrée, mais elle change ses couleurs (tout orange sur fond orange).
   const [relight, setRelight] = useState(false);
   // Visage refait net sur ce PC après la génération (Wan le génère en quelques dizaines de pixels).
   const [facePass, setFacePass] = useState(true);
-  const maxCharacter = character?.max_s ?? 10;
+  const maxCharacter = onLocal ? localWan!.max_s : (character?.max_s ?? 10);
   const tooLong = isCharacter && len > maxCharacter + 0.01;
   const maxPeople = character?.max_people ?? 2;
   const people = Math.max(1, active.length);
   const badCount = isCharacter && active.length > maxPeople;
-  const gpuConfigured = isCharacter ? !!character?.configured : !!p.status?.gpu.configured;
+  const gpuConfigured = onLocal || (isCharacter ? !!character?.configured : !!p.status?.gpu.configured);
   const canReview = !isCharacter && !useGpu;
-  const blockedByGpu = !!info.gpuOnly && !useGpu;
+  const blockedByGpu = !!info.gpuOnly && !useGpu && !onLocal;
   // Mode « vidéo complète » : le reste du clip est seulement réencodé (≈ 4× plus vite que le temps réel).
   const fullExtra = p.video.info!.duration * 0.25;
   // ZeroGPU : temps GPU (= quota) par image, + envoi, file d'attente et réveil éventuel du Space.
@@ -150,7 +160,13 @@ function Setup(p: Props) {
   const quotaLeft = knownQuota?.left_s != null
     ? knownQuota.left_s
     : (p.status?.gpu.free_quota_s ?? 300) - (p.status?.gpu.used_today_s ?? 0);
-  const estimate = useGpu
+  // Wan sur ce PC : secondes de calcul par seconde de vidéo (mesurées), × étapes / 4, × personnes.
+  const localSeconds = onLocal
+    ? len * (localWan!.s_per_s[resolution as "480p" | "720p"] ?? 900) * (steps / 4) * people + facePassSeconds + 120
+    : 0;
+  const estimate = onLocal
+    ? localSeconds + (output === "full" ? fullExtra : 0)
+    : useGpu
     ? gpuSeconds + (isCharacter ? 90 + facePassSeconds : 60) + (output === "full" ? fullExtra : 0)
     : frames * spf * swapFactor + 15 + (output === "full" ? fullExtra : 0);
   const faceSet = useQuery({ queryKey: ["faceset", p.faceSetId], queryFn: () => api.faceSet(p.faceSetId) });
@@ -174,8 +190,8 @@ function Setup(p: Props) {
         ai_label: aiLabel,
         mappings: active.map(({ t, box, person }) => ({ t, box, person })),
         level: p.level,
-        use_gpu: useGpu,
-        ...(isCharacter ? { resolution, steps, relight, face_pass: facePass } : {}),
+        use_gpu: useGpu || onLocal,
+        ...(isCharacter ? { resolution, steps, relight, face_pass: facePass, engine: onLocal ? "local" : "space" } : {}),
         ...(isFaceLevel ? { restore } : {}),
         review: canReview && review,
         limit_fps: highFps && limitFps,
@@ -343,20 +359,49 @@ function Setup(p: Props) {
           )}
           {isCharacter && (
             <div className="mt-4 border-t border-line pt-4">
+              {localWan && (
+                <>
+                  <div className="mb-1 text-[13px] font-medium">Où générer la personne</div>
+                  <SegmentedControl
+                    value={engine}
+                    onChange={pickEngine}
+                    className="mb-3 w-full"
+                    options={[
+                      { value: "local", label: "Sur ce PC · sans quota" },
+                      { value: "space", label: "Space ZeroGPU · rapide" },
+                    ]}
+                  />
+                </>
+              )}
               <div className="mb-1 text-[13px] font-medium">Qualité de la personne générée</div>
               <SegmentedControl
                 value={resolution}
                 onChange={setResolution}
                 className="w-full"
-                options={[
-                  { value: "360p", label: "360p · économique" },
-                  { value: "480p", label: "480p · plus net" },
-                ]}
+                options={
+                  onLocal
+                    ? [
+                        { value: "480p", label: "480p · ≈ 4 min / s" },
+                        { value: "720p", label: "720p · le plus net" },
+                      ]
+                    : [
+                        { value: "360p", label: "360p · économique" },
+                        { value: "480p", label: "480p · plus net" },
+                      ]
+                }
               />
               <p className="mt-2 text-[13px] text-muted">
                 La personne est générée en {resolution} puis recollée sur la vidéo : le reste de l'image garde sa netteté.
-                {resolution === "480p" ? " Environ 2,2× plus de quota qu'en 360p." : ""}
+                {!onLocal && resolution === "480p" ? " Environ 2,2× plus de quota qu'en 360p." : ""}
               </p>
+              {onLocal && (
+                <Notice tone="warn" className="mt-3">
+                  Sur ce PC, c'est long : ≈ {duration(len * (localWan!.s_per_s[resolution as "480p" | "720p"] ?? 900) * (steps / 4) * people)} de
+                  calcul pour ce passage ({resolution === "720p" ? "≈ 15 min par seconde de vidéo" : "≈ 4 min par seconde de vidéo"}). Idéal la nuit :
+                  les rendus lancés s'enchaînent tout seuls, et si la carte décroche le calcul reprend au bloc interrompu. Pense à régler la mise
+                  en veille de Windows sur « Jamais » pendant ce temps, et à fermer les applis gourmandes (la carte utilise la RAM du PC).
+                </Notice>
+              )}
               <div className="mt-3 mb-1 text-[13px] font-medium">Étapes de génération</div>
               <SegmentedControl
                 value={String(steps)}
@@ -404,12 +449,12 @@ function Setup(p: Props) {
               )}
             </div>
           )}
-          {info.localOnly ? (
+          {onLocal ? null : info.localOnly ? (
             <Notice tone="info" className="mt-4">
               Ce niveau tourne sur le processeur de ce PC (pas sur ZeroGPU) : compte environ 8 s par image. Le décor caché par
               l'ancienne tête est reconstruit avant le rendu (~30 s de préparation).
             </Notice>
-          ) : (
+          ) : !onLocal ? (
             <GpuOption
               checked={useGpu}
               onChange={setUseGpu}
@@ -422,7 +467,7 @@ function Setup(p: Props) {
               pro={!!p.status?.gpu.pro}
               spaceLabel={isCharacter ? "le Space du niveau 4" : undefined}
             />
-          )}
+          ) : null}
           <div className="mt-auto pt-6">
             {p.status && !p.status.worker && (
               <Notice tone="warn" className="mb-4">
@@ -441,7 +486,14 @@ function Setup(p: Props) {
                 </div>
                 <div className="font-mono text-lg tabular">≈ {duration(estimate)}</div>
                 <div className="mt-0.5 font-mono text-[11px] text-faint tabular" title="Images du passage × secondes par image (mesurée sur ta machine) × visages remplacés">
-                  {isCharacter ? (
+                  {onLocal ? (
+                    <>
+                      {len.toFixed(1).replace(".", ",")} s × {Math.round(localWan!.s_per_s[resolution as "480p" | "720p"] ?? 900)} s par seconde ({resolution}, sur ce PC)
+                      {steps !== 4 ? ` × ${steps}/4 étapes` : ""}
+                      {people > 1 ? ` × ${people} personnes` : ""} + ~2 min de démarrage et de recollage
+                      {facePass ? ` + ${duration(facePassSeconds)} de visage` : ""}
+                    </>
+                  ) : isCharacter ? (
                     <>
                       {characterBlocks} bloc{characterBlocks > 1 ? "s" : ""} × {steps} étapes × {Math.round(perBlockStep)} s ({resolution}) + préparation
                       {people > 1 ? ` × ${people} personnes` : ""} + ~1 min 30 d'envoi et de recollage
@@ -598,6 +650,7 @@ const CHARACTER_STAGES: Stage[] = [
   { key: "pose", label: "Squelette et visage" },
   { key: "mask", label: "Silhouette" },
   { key: "generate", label: "Génération de la personne" },
+  { key: "retry", label: "Relance après un plantage" },
   { key: "face", label: "Visage net (sur ce PC)" },
   { key: "assemble", label: "Recollage + son" },
 ];
@@ -607,7 +660,12 @@ const REVIEWED_STAGES: Stage[] = [{ key: "assemble", label: "Assemblage + son" }
 
 function stagesOf(j: Job): Stage[] {
   if (j.params.review_step) return j.params.review_step === "fix" ? FIX_STAGES : REVIEWED_STAGES;
-  if (j.params.level === "character") return CHARACTER_STAGES.filter((s) => s.key !== "face" || j.params.face_pass !== false);
+  if (j.params.level === "character")
+    return CHARACTER_STAGES.filter(
+      (s) =>
+        (s.key !== "face" || j.params.face_pass !== false) &&
+        (j.params.engine === "local" ? !(["wake", "queue", "gpu"] as (string | null)[]).includes(s.key) : s.key !== "retry"),
+    );
   return j.params.use_gpu ? REMOTE_STAGES : STAGES;
 }
 
@@ -632,6 +690,7 @@ function overall(j: Job): number {
     case "pose":
     case "mask":
     case "generate":
+    case "retry":
       return 0.07 + gpuShare(j) * (before + frac / passes); // progression du Space niveau 4, en ‰
     case "face":
       return 0.07 + gpuShare(j) + (0.95 - 0.07 - gpuShare(j)) * frac;
@@ -688,8 +747,18 @@ const REMOTE_HINT: Partial<Record<StageKey, string>> = {
   pose: "Calcul sur ZeroGPU : repérage du squelette et du visage de la personne choisie.",
   mask: "Calcul sur ZeroGPU : découpe de sa silhouette.",
   generate: "Calcul sur ZeroGPU : la personne de ta photo est générée à sa place.",
+  retry: "La carte graphique a décroché : ComfyUI est relancé et le calcul reprend au bloc interrompu.",
   swap: "Calcul sur ZeroGPU : remplacement des visages.",
   face: "Sur ce PC, sans quota : ton vrai visage est remis net, en pleine résolution, sur la personne générée.",
+};
+
+/** Niveau 4 sur ce PC (Wan dans ComfyUI) : rien ne part sur Internet. */
+const LOCAL_HINT: Partial<Record<StageKey, string>> = {
+  pose: "Sur ce PC : repérage du squelette et du visage de la personne choisie.",
+  mask: "Sur ce PC : découpe de sa silhouette (SAM2 sur la carte Arc).",
+  generate: "Sur ce PC : Wan génère la personne de ta photo à sa place, par blocs de 2,6 s. Long : idéal la nuit.",
+  retry: "La carte graphique a décroché : ComfyUI est relancé et le calcul reprend au bloc interrompu.",
+  face: REMOTE_HINT.face,
 };
 
 /** Rendu en pause : ce qui est déjà calculé est gardé, la reprise repart à la même image. */
@@ -849,7 +918,9 @@ function Running({ job, video, worker }: { job: Job; video: Video; worker: boole
                 {!queued && passLabel && stageKey !== "cut" && stageKey !== "assemble" ? ` · ${passLabel}` : ""}
                 {!queued && stageDetail(job, inStage) ? <span className="ml-2 font-mono text-muted tabular">{stageDetail(job, inStage)}</span> : null}
               </span>
-              {remote && !queued && stageKey && REMOTE_HINT[stageKey] && <span className="max-w-md text-[13px]">{REMOTE_HINT[stageKey]}</span>}
+              {remote && !queued && stageKey && (job.params.engine === "local" ? LOCAL_HINT : REMOTE_HINT)[stageKey] && (
+                <span className="max-w-md text-[13px]">{(job.params.engine === "local" ? LOCAL_HINT : REMOTE_HINT)[stageKey]}</span>
+              )}
             </div>
           )}
           {hasPreview && (

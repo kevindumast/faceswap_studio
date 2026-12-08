@@ -70,7 +70,8 @@ class JobIn(BaseModel):
     target: Target | None = None  # ancien format : un seul visage, toutes les photos
     level: Literal["face", "face_tone", "head", "character"] = "face"
     use_gpu: bool = False         # jamais implicite : CPU sauf case cochée par l'utilisateur
-    resolution: Literal["360p", "480p"] = "360p"  # niveau 4 uniquement
+    resolution: Literal["360p", "480p", "720p"] = "360p"  # niveau 4 uniquement (720p : moteur local seulement)
+    engine: Literal["space", "local"] = "space"  # niveau 4 : Space ZeroGPU, ou Wan sur ce PC (profil « Pleine puissance »)
     steps: int | None = Field(default=None, ge=2, le=20)  # niveau 4 : étapes de génération (4 = modèle distillé)
     relight: bool = False         # niveau 4 : la personne prend la lumière du décor (sinon : les couleurs de sa photo)
     face_pass: bool = True        # niveau 4 : visage refait net sur ce PC après la génération
@@ -80,8 +81,14 @@ class JobIn(BaseModel):
     consent: bool = False
 
 
-def check_level(level: str, use_gpu: bool, active_mappings: int, length: float = 0.0, restore: bool = False) -> None:
+def check_level(level: str, use_gpu: bool, active_mappings: int, length: float = 0.0, restore: bool = False,
+                engine: str = "space", resolution: str = "480p") -> None:
     """Refuse ce qui ne peut pas tourner, sans jamais basculer d'un moteur à l'autre à la place de l'utilisateur."""
+    if level == CHARACTER and engine == "local":
+        check_character_local(active_mappings, length, resolution)
+        return
+    if level == CHARACTER and resolution == "720p":
+        raise HTTPException(422, "Le 720p n'existe qu'avec le moteur local du niveau 4 (profil « Pleine puissance »).")
     if restore and level not in (FACE, FACE_TONE):
         raise HTTPException(422, "L'option « netteté » ne s'applique qu'aux niveaux 1 et 2.")
     if restore and use_gpu:
@@ -106,6 +113,24 @@ def check_level(level: str, use_gpu: bool, active_mappings: int, length: float =
         raise HTTPException(422, f"Le niveau 4 remplace 1 à {max_people} personnes par rendu (un passage GPU chacune).")
     if not use_gpu and not models_ready(level):
         raise HTTPException(422, "Les modèles de ce niveau ne sont pas installés (bouton « Installer » à l'étape Visages).")
+
+
+def check_character_local(active_mappings: int, length: float, resolution: str) -> None:
+    """Niveau 4 sur ce PC (Wan dans ComfyUI) : pas de quota, mais long (≈ 15 min par seconde en 720p)."""
+    from src import character_local
+
+    if not character_local.available():
+        raise HTTPException(422, "Le moteur local du niveau 4 n'est pas disponible : choisis le profil « Pleine puissance » "
+                                 "(pastille du moteur) sur le PC où Wan est installé.")
+    if resolution not in character_local.RESOLUTIONS:
+        raise HTTPException(422, "Sur ce PC, le niveau 4 se fait en 480p ou 720p.")
+    ccfg = load_config().get("levels", {}).get(CHARACTER, {})
+    max_s = float((ccfg.get("local") or {}).get("max_s", 30))
+    if length > max_s + 0.01:
+        raise HTTPException(422, f"Le niveau 4 sur ce PC est limité à {max_s:g} s d'extrait : raccourcis le passage.")
+    max_people = int(ccfg.get("max_people", 2))
+    if not 1 <= active_mappings <= max_people:
+        raise HTTPException(422, f"Le niveau 4 remplace 1 à {max_people} personnes par rendu (un passage chacune).")
 
 
 def public(job: dict) -> dict:
@@ -198,7 +223,7 @@ def create_job(body: JobIn) -> dict:
     unknown = {m.person for m in body.mappings} - known
     if unknown:
         raise HTTPException(422, f"Personne(s) inconnue(s) : {', '.join(sorted(unknown))}.")
-    check_level(body.level, body.use_gpu, len(body.mappings), length, body.restore)
+    check_level(body.level, body.use_gpu, len(body.mappings), length, body.restore, body.engine, body.resolution)
 
     freeze(body.face_set_id)   # les personnes de ce rendu ne changeront plus (voir routes_faces)
     job_id = db.new_id()
