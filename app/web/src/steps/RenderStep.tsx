@@ -199,7 +199,7 @@ function Setup(p: Props) {
         mappings: active.map(({ t, box, person }) => ({ t, box, person })),
         level: p.level,
         use_gpu: (useGpu || onLocal) && !isHead,
-        ...(onHeadWan ? { engine: "local" as const } : {}),
+        ...(onHeadWan ? { engine: "local" as const, face_pass: false } : {}),
         ...(isCharacter ? { resolution, steps, relight, face_pass: facePass, engine: onLocal ? "local" : "space" } : {}),
         ...(isFaceLevel ? { restore } : {}),
         review: canReview && review,
