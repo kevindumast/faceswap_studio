@@ -4,10 +4,11 @@ Usage :
   python scripts/download_models.py                # base : détection + ArcFace + inswapper (niveau 1)
   python scripts/download_models.py --level tone   # + segmentation du visage (niveau 2 : teint)
   python scripts/download_models.py --level head   # + LivePortrait et LaMa (niveau 3 : tête complète, ~520 Mo)
-  python scripts/download_models.py --level restore  # + CodeFormer (option « netteté », niveaux 1 et 2)
+  python scripts/download_models.py --level restore  # + modèle de l'option « netteté » (niveaux 1 et 2)
+  python scripts/download_models.py --level max    # + tous les modèles FaceFusion du profil « max » (~2 Go)
   python scripts/download_models.py --all
 
-Licence : modèles InsightFace = usage non commercial uniquement.
+Licence : modèles InsightFace et FaceFusion = usage non commercial uniquement.
 """
 from __future__ import annotations
 
@@ -19,8 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from src import models  # noqa: E402
 
 GROUPS = {"base": "détection + ArcFace + inswapper", "tone": "segmentation du visage (BiSeNet)",
-          "head": "LivePortrait + LaMa (tête complète)", "restore": "CodeFormer (option « netteté », niveaux 1 et 2)"}
-NEEDS = {"tone": ["tone"], "head": ["tone", "head"], "restore": ["restore"]}
+          "head": "LivePortrait + LaMa (tête complète)", "restore": "option « netteté » (niveaux 1 et 2)",
+          "engine": "moteur des niveaux 1 et 2 du profil actif", "max": "HyperSwap, AlphaFace, XSeg, hrffa, GPEN (profil « max »)"}
+NEEDS = {"tone": ["tone"], "head": ["tone", "head"], "restore": ["restore"], "engine": ["engine"], "max": ["tone", "engine", "max"]}
 
 
 def main() -> None:

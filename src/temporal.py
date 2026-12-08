@@ -64,8 +64,9 @@ class TargetTracker:
         self.prev_kps = kps
         self.prev_bbox = bbox
 
-    def update(self, faces: list, embed: Callable[[object], None]):
-        """Renvoie le visage à swapper pour cette frame (ou None). `embed(face)` calcule l'embedding à la demande."""
+    def update(self, faces: list, embed: Callable[[object], None], refine: Callable[[object], None] | None = None):
+        """Renvoie le visage à swapper pour cette frame (ou None). `embed(face)` calcule l'embedding à la demande ;
+        `refine(face)` remplace ses points clés par des repères plus précis, avant le lissage."""
         face = None
         if self.since_verify < self.verify_every:
             face = self._by_position(faces)
@@ -78,6 +79,8 @@ class TargetTracker:
             self.since_verify = 0
         if face is not None:
             self.missed = 0
+            if refine is not None:
+                refine(face)
             self.smooth(face)
             return face
         self.missed += 1

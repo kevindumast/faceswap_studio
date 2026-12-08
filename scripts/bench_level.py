@@ -4,6 +4,9 @@ Exemple, sur l'extrait d'un rendu déjà fait (comparé au résultat de l'ancien
   python scripts/bench_level.py --video data/jobs/<job>/cut.mp4 --start 40 --end 46 --person <personne> ^
       --compare avant=data/jobs/<job>/result.mp4 --variant apres --variant "sans_compensation:levels.face_tone.tone_wb_compensation=0"
 
+Comparer les moteurs des niveaux 1 et 2 (profil « max ») sur un vrai passage :
+  python scripts/bench_level.py --video data/jobs/<job>/cut.mp4 --start 10 --end 16 --person <personne> --level face --moteurs
+
 --variant nom[:clé=valeur,clé=valeur] : un rendu avec la config actuelle, modifiée par ces clés (notation pointée).
 --compare nom=vidéo : une vidéo déjà rendue du même passage (même début que --video), découpée sur la même plage.
 
@@ -30,13 +33,24 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from src import media, parsing  # noqa: E402
+from src import media, models, parsing  # noqa: E402
 from src.config import load_config  # noqa: E402
 from src.faces import detect_boxes, iou  # noqa: E402
 from src.levels import FACE_TONE, HEAD, PersonAssets  # noqa: E402
-from src.pipeline import FaceMapping, RenderStats, swap_segment  # noqa: E402
+from src.pipeline import FaceMapping, RenderStats, reset_sessions, swap_segment  # noqa: E402
 
 SKIN = (parsing.SKIN, parsing.NOSE, parsing.NECK)
+# --moteurs : du réglage d'origine au plus complet, pour choisir le moteur du profil « max » à l'œil.
+_FULL = "face_engine.occluder=xseg_1,face_engine.landmarks=hrffa"
+ENGINE_VARIANTS = [
+    "inswapper:face_engine.swapper=inswapper_128,face_engine.pixel_boost=128,face_engine.occluder=none,"
+    "face_engine.landmarks=detector",
+    f"hyperswap_1a_512:face_engine.swapper=hyperswap_1a_256,face_engine.pixel_boost=512,{_FULL}",
+    f"hyperswap_1b_512:face_engine.swapper=hyperswap_1b_256,face_engine.pixel_boost=512,{_FULL}",
+    f"hyperswap_1c_512:face_engine.swapper=hyperswap_1c_256,face_engine.pixel_boost=512,{_FULL}",
+    f"alphaface_256:face_engine.swapper=alphaface_256,face_engine.pixel_boost=256,{_FULL}",
+    f"alphaface_512:face_engine.swapper=alphaface_256,face_engine.pixel_boost=512,{_FULL}",
+]
 GREY_BLUE_B = 130
 
 
@@ -188,6 +202,9 @@ def main() -> None:
     who.add_argument("--faces", type=Path, help="dossier de photos de la personne source")
     ap.add_argument("--level", default=FACE_TONE)
     ap.add_argument("--variant", action="append", default=[], help="nom[:clé=valeur,…] ; répétable")
+    ap.add_argument("--moteurs", action="store_true",
+                    help="ajoute les variantes du moteur des niveaux 1-2 (inswapper, HyperSwap, AlphaFace, XSeg, repères)")
+    ap.add_argument("--restore", action="store_true", help="option « netteté » activée pour toutes les variantes")
     ap.add_argument("--compare", action="append", default=[], help="nom=vidéo déjà rendue du même passage ; répétable")
     ap.add_argument("--sheet", type=int, default=6, help="images sur la planche")
     ap.add_argument("--height", type=int, default=360, help="hauteur de chaque vignette de la vidéo côte à côte")
@@ -206,11 +223,19 @@ def main() -> None:
     report: dict[str, dict] = {}
     person = load_person(args)
     base = copy.deepcopy(dict(load_config()))
-    for name, overrides in [parse_variant(v) for v in args.variant] or [("actuel", {})]:
+    variants = [parse_variant(v) for v in args.variant]
+    if args.moteurs:
+        variants += [parse_variant(v) for v in ENGINE_VARIANTS]
+    for name, overrides in variants or [("actuel", {})]:
         apply_overrides(base, overrides)
+        reset_sessions()                       # modèles de la variante précédente oubliés
+        for group in ("engine", "restore"):    # modèles FaceFusion de la variante, téléchargés au besoin
+            if (group == "engine" or args.restore) and not models.is_ready(group):
+                print(f"↓ modèles {group} de la variante {name}")
+                models.ensure(group)
         out = args.out / f"{name}.mp4"
         t0 = time.perf_counter()
-        stats = swap_segment(clip, [FaceMapping(person)], args.level, out, stats=RenderStats())
+        stats = swap_segment(clip, [FaceMapping(person)], args.level, out, restore=args.restore, stats=RenderStats())
         elapsed = time.perf_counter() - t0
         videos[name] = out
         report[name] = {"reglages": overrides, "s_par_image": round(elapsed / max(1, stats.frames), 3),
