@@ -8,7 +8,6 @@ Le recollage d'insightface est remplacé par le nôtre :
 """
 from __future__ import annotations
 
-import threading
 from functools import lru_cache
 
 import cv2
@@ -21,7 +20,6 @@ from .parsing import GLASSES, HAT, L_BROW, L_EYE, L_LIP, MOUTH, NOSE, R_BROW, R_
 # Ce qui compte comme visage d'origine visible. HAT : de profil, BiSeNet range souvent le bas du visage en « chapeau ».
 FACE_CLASSES = (SKIN, L_BROW, R_BROW, L_EYE, R_EYE, GLASSES, NOSE, MOUTH, U_LIP, L_LIP, HAT)
 
-_lock = threading.Lock()
 SIZE = 128
 MAX_SHIFT = np.array([20.0, 12.0, 12.0], np.float32)   # écart de couleur corrigé au plus (L, a, b en LAB 8 bits)
 
@@ -76,13 +74,16 @@ def color_shift(fake: np.ndarray, original: np.ndarray) -> np.ndarray | None:
     return np.clip(shift, -MAX_SHIFT, MAX_SHIFT)
 
 
-@lru_cache(maxsize=1)
-def face_zone() -> np.ndarray:
+@lru_cache(maxsize=4)
+def face_zone(size: int = SIZE) -> np.ndarray:
     """Forme douce du visage dans l'espace aligné : la correction de couleur s'y limite. Appliquée à tout le carré,
     elle éclaircissait aussi le bout de décor qu'il contient (rectangle visible sur un fond uni)."""
     m = np.zeros((SIZE, SIZE), np.float32)
     cv2.ellipse(m, (64, 70), (40, 54), 0, 0, 360, 1.0, -1)
-    return cv2.GaussianBlur(m, (0, 0), 8)[..., None]
+    m = cv2.GaussianBlur(m, (0, 0), 8)
+    if size != SIZE:
+        m = cv2.resize(m, (size, size), interpolation=cv2.INTER_LINEAR)
+    return m[..., None]
 
 
 def _shift_lab(img: np.ndarray, shift: np.ndarray, weight: np.ndarray | None = None) -> np.ndarray:
@@ -119,13 +120,17 @@ def swap_face(frame: np.ndarray, target_face, source_face, state: SwapState | No
 
     `restore` : option « netteté » (CodeFormer) sur le visage généré, avant recollage — voir src/restore.py.
     """
+    from . import face_engine
+
     rcfg = load_config().render
-    with _lock:
-        fake, M = swapper().get(frame, target_face, source_face, paste_back=False)
+    fake, M = face_engine.generate(frame, target_face, source_face)   # côté 128 (inswapper) à 512 (pixel boost)
+    n = fake.shape[0]
     strength = float(rcfg.get("swap_color_match", 1.0))
     if strength > 0:
-        original = cv2.warpAffine(frame, M, (SIZE, SIZE), borderValue=0.0)
-        shift = color_shift(fake, original)
+        # Couleur mesurée dans l'espace aligné 128 (zones des joues et du nez définies à cette taille).
+        original = cv2.warpAffine(frame, M * (SIZE / n), (SIZE, SIZE), borderValue=0.0)
+        small = fake if n == SIZE else cv2.resize(fake, (SIZE, SIZE), interpolation=cv2.INTER_AREA)
+        shift = color_shift(small, original)
         if state is not None:
             if shift is None:
                 shift = state.shift
@@ -134,13 +139,18 @@ def swap_face(frame: np.ndarray, target_face, source_face, state: SwapState | No
                 shift = s * state.shift + (1 - s) * shift
             state.shift = shift
         if shift is not None:
-            fake = _shift_lab(fake, strength * shift, face_zone())
-    base_M = M                          # espace aligné 128 (avant un éventuel agrandissement par la netteté)
+            fake = _shift_lab(fake, strength * shift, face_zone(n))
+    base_M = M * (SIZE / n)             # espace aligné 128 (avant un éventuel agrandissement par la netteté)
     if restore:
         from . import restore as _restore
 
-        fake = _restore.restore(fake, float(rcfg.get("restore_fidelity", 0.5)))
-        M = M * (fake.shape[0] / SIZE)   # le collage se fait maintenant depuis un visage plus grand (même cadrage)
+        restored = _restore.restore(fake, float(rcfg.get("restore_fidelity", 0.5)))
+        blend = float(face_engine.settings()["restore_blend"])
+        if blend < 1.0:   # part du visage restauré : moins de scintillement, ressemblance mieux gardée
+            up = cv2.resize(fake, restored.shape[:2][::-1], interpolation=cv2.INTER_CUBIC)
+            restored = cv2.addWeighted(restored, blend, up, 1.0 - blend, 0.0)
+        M = M * (restored.shape[0] / n)  # le collage se fait maintenant depuis un visage plus grand (même cadrage)
+        fake = restored
     mask = paste_mask(float(rcfg.get("swap_mask_erode", 0.1)), float(rcfg.get("swap_mask_blur", 0.02)), fake.shape[0])
     occlusion = occlusion_mask(frame, base_M, fake.shape[0]) if rcfg.get("occlusion_mask", True) else None
     if occlusion is not None:
@@ -158,19 +168,30 @@ def occlusion_mask(frame: np.ndarray, M: np.ndarray, size: int) -> np.ndarray | 
     donc pas le visage généré (sinon un nez ou une bouche apparaissait par-dessus l'objet). None si la segmentation
     n'est pas installée (niveau 2) ou si elle ne trouve presque rien (profil extrême : mieux vaut le collage simple).
     """
-    from . import parsing
+    from . import face_engine, parsing
 
     try:
         parsing._session()
+        has_parser = True
     except ModelsMissing:
-        return None
+        has_parser = False
     n = OCCLUSION_SIZE
     Mo = M * (n / SIZE)
     original = cv2.warpAffine(frame, Mo, (n, n), borderMode=cv2.BORDER_REPLICATE)
-    labels = parsing.parse(original)
-    face = parsing.mask(labels, FACE_CLASSES).astype(np.uint8)
-    if face.mean() < 0.15:
+    # XSeg (profil « max ») : entraîné sur ce qui passe devant un visage, il détoure mains et objets plus finement.
+    visible = face_engine.occluder_visible(original)
+    if not has_parser and visible is None:
         return None
+    if has_parser:
+        face = parsing.mask(parsing.parse(original), FACE_CLASSES).astype(np.uint8)
+        if face.mean() < 0.15:
+            return None
+        if visible is not None:
+            face &= (visible > 0.5).astype(np.uint8)
+    else:
+        face = (visible > 0.5).astype(np.uint8)
+        if face.mean() < 0.15:
+            return None
     # Petites erreurs de segmentation bouchées, puis bord adouci pour un raccord invisible.
     face = cv2.morphologyEx(face, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
     soft = cv2.GaussianBlur(face.astype(np.float32), (0, 0), n * 0.012)

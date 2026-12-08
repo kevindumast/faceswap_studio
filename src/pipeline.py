@@ -19,7 +19,7 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from . import media
+from . import face_engine, media
 from .config import load_config
 from .faces import detect, detect_boxes, detect_in_region, embed, iou
 from .identity import source_from_dir
@@ -299,6 +299,9 @@ def _compute(frame: np.ndarray, active: list, threshold: float, smoothing: float
             embed(frame, f)
 
     # Chaque suivi choisit son visage ; un visage pris n'est plus disponible pour les suivants.
+    def refine(f):   # repères 68 points (profil « max ») avant le lissage ; sans effet sinon
+        face_engine.refine_kps(frame, f)
+
     claimed, picks = [], []
     for entry in active:
         tracker = entry[1]
@@ -309,7 +312,7 @@ def _compute(frame: np.ndarray, active: list, threshold: float, smoothing: float
             # Pas de cible choisie : identité du plus grand visage de la première frame utile.
             embed_once(free[0])
             tracker = entry[1] = TargetTracker(free[0].normed_embedding, threshold, smoothing)
-        face = tracker.update(free, embed_once)
+        face = tracker.update(free, embed_once, refine)
         if face is not None:
             claimed.append(face)
             picks.append((face, entry))
@@ -343,6 +346,7 @@ def reset_sessions() -> None:
 
     for factory in (faces.analyzer, swap.swapper, parsing._session, head._session, restore._session):
         factory.cache_clear()
+    face_engine.reset()
 
 
 def swap_segment(clip: Path, mappings: list[FaceMapping], level: str, out: Path, *, stabilize: bool = True,

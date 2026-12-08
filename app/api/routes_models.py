@@ -16,7 +16,22 @@ from .common import background
 router = APIRouter(prefix="/api/models", tags=["models"])
 
 # Taille approximative à télécharger par groupe (affichée sur le bouton « Installer »).
-GROUP_MB = {"base": 850, "tone": 94, "head": 540, "restore": 360}
+GROUP_MB = {"base": 850, "tone": 94, "head": 540, "restore": 360, "engine": 0}
+# Modèles du groupe « engine » (profil « max ») : taille selon les réglages actifs.
+ENGINE_MB = {"alphaface_256": 556, "hyperswap_1a_256": 400, "hyperswap_1b_256": 400, "hyperswap_1c_256": 400,
+             "xseg_1": 70, "xseg_2": 70, "xseg_3": 70, "hrffa": 36}
+
+
+def group_mb(group: str) -> int:
+    if group == "engine":
+        from src.face_engine import extra_models
+
+        return sum(ENGINE_MB.get(name, 100) for name in extra_models())
+    if group == "restore":
+        from src.face_engine import settings
+
+        return 284 if settings()["restorer"] == "gpen_bfr_512" else GROUP_MB["restore"]
+    return GROUP_MB.get(group, 0)
 
 
 def _download_state(group: str) -> dict | None:
@@ -80,7 +95,7 @@ def levels_status(available: tuple[str, ...]) -> dict:
             "gpu_only": level == CHARACTER,
             "ready": level in available and not missing,
             "missing_groups": missing,
-            "install_mb": sum(GROUP_MB.get(g, 0) for g in missing),
+            "install_mb": sum(group_mb(g) for g in missing),
             "installing": next((d for d in downloads.values() if d and d.get("running")), None),
             "install_error": next((d["error"] for d in downloads.values() if d and d.get("error")), None),
             "sec_per_frame": sec_per_frame(level, engine),
@@ -93,7 +108,7 @@ def restore_status() -> dict:
     download = _download_state("restore")
     return {
         "ready": models.is_ready("restore"),
-        "install_mb": GROUP_MB["restore"],
+        "install_mb": group_mb("restore"),
         "installing": download if download and download.get("running") else None,
         "install_error": download["error"] if download and download.get("error") else None,
     }

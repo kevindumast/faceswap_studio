@@ -69,6 +69,8 @@ models:
   restore: codeformer.onnx                # option « netteté » niveaux 1 et 2 : restauration du visage collé (128 px → 512 px)
   restore_urls:
     - https://huggingface.co/facefusion/models-3.0.0/resolve/main/codeformer.onnx
+  # Modèles FaceFusion du moteur des niveaux 1 et 2 (profil « max ») : models/<nom>.onnx, voir face_engine ci-dessous.
+  facefusion_url: https://huggingface.co/facefusion/{repo}/resolve/main/{file}
   head:                                   # niveau 3 (dossier models/head) : LivePortrait + LaMa, ~520 Mo
     feature_extractor: live_portrait_feature_extractor.onnx
     motion_extractor: live_portrait_motion_extractor.onnx
@@ -80,6 +82,17 @@ models:
       - https://huggingface.co/facefusion/models-3.0.0/resolve/main/{file}
     lama:
       - https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx
+
+# Moteur des niveaux 1 et 2 (src/face_engine.py). Valeurs ci-dessous = moteur d'origine, celui du portable.
+# Le profil « max » les remplace (modèles : python scripts/download_models.py --level max ;
+# comparaison à l'œil : python scripts/bench_level.py ... --moteurs).
+face_engine:
+  swapper: inswapper_128       # inswapper_128 | hyperswap_1a_256 | hyperswap_1b_256 | hyperswap_1c_256 | alphaface_256
+  pixel_boost: 128             # résolution du visage généré : taille du modèle, ou 512 avec un modèle 256 (4 passes)
+  occluder: none               # none | xseg_1 | xseg_2 | xseg_3 : détourage de ce qui passe devant le visage, avec BiSeNet
+  restorer: codeformer         # option « netteté » : codeformer | gpen_bfr_512
+  restore_blend: 1.0           # part du visage restauré (moins = moins de scintillement, ressemblance mieux gardée)
+  landmarks: detector          # detector (5 points du détecteur) | hrffa (68 points : visage collé plus stable)
 
 # Niveaux de transformation. sec_per_frame = estimation CPU avant la première mesure sur ta machine.
 levels:

@@ -18,7 +18,8 @@ FACE, FACE_TONE, HEAD, CHARACTER = "face", "face_tone", "head", "character"
 ALL_LEVELS = (FACE, FACE_TONE, HEAD, CHARACTER)
 FRAME_LEVELS = (FACE, FACE_TONE, HEAD)
 # Modèles nécessaires en local, par niveau (groupes de src/models.py).
-MODEL_GROUPS = {FACE: ("base",), FACE_TONE: ("base", "tone"), HEAD: ("base", "tone", "head")}
+# « engine » : modèles FaceFusion du profil matériel actif (vide sur le portable, cf. src/face_engine.py).
+MODEL_GROUPS = {FACE: ("base", "engine"), FACE_TONE: ("base", "tone", "engine"), HEAD: ("base", "tone", "head")}
 
 
 @dataclass
@@ -55,8 +56,10 @@ class FaceStrategy(Strategy):
         self.restore = restore    # option « netteté » : restauration du visage généré avant recollage
 
     def apply(self, frame, face):
+        from .face_engine import refine_kps
         from .swap import swap_face
 
+        refine_kps(frame, face)   # déjà fait par le suivi au rendu ; utile à la vérification (review)
         return swap_face(frame, face, self.person.source, self.swap_state, restore=self.restore)
 
 

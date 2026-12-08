@@ -57,7 +57,17 @@ def group_files(group: str) -> list[Path]:
 
         return [model_path(name) for name in FILES]
     if group == "restore":
-        return [models / cfg.models.restore]
+        from .restore import restore_path
+
+        return [restore_path(cfg)]
+    if group == "engine":   # modèles FaceFusion des niveaux 1 et 2 choisis par le profil (aucun sur le portable)
+        from .face_engine import extra_models, model_file
+
+        return [model_file(name) for name in extra_models(cfg)]
+    if group == "max":      # tous les candidats du profil « max » (banc de comparaison)
+        from .face_engine import candidate_models, model_file
+
+        return [model_file(name) for name in candidate_models()]
     raise KeyError(group)
 
 
@@ -104,9 +114,23 @@ def ensure(group: str, on_progress: Progress | None = None) -> None:
                              int(sizes[name] * 0.8 * (1 << 20)), lambda f, d=done, s=share: report(d + f * s))
             done += sizes[name] / total
     elif group == "restore":
-        path = models / cfg.models.restore
+        from . import face_engine
+        from .restore import restore_path
+
+        path = restore_path(cfg)
+        name = face_engine.settings(cfg)["restorer"]
         if not path.is_file():
-            _fetch_first(list(cfg.models.get("restore_urls", [])), path, 300 << 20, report)
+            sources = list(cfg.models.get("restore_urls", [])) if name == "codeformer" else face_engine.urls(name)
+            _fetch_first(sources, path, 200 << 20, report)
+    elif group in ("engine", "max"):
+        from . import face_engine
+
+        names = face_engine.extra_models(cfg) if group == "engine" else face_engine.candidate_models()
+        for i, name in enumerate(names):
+            dst = face_engine.model_file(name)
+            if not dst.is_file():
+                _fetch_first(face_engine.urls(name), dst, 10 << 20,
+                             lambda f, i=i: report((i + f) / len(names)))
     else:
         raise KeyError(group)
     report(1.0)
