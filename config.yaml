@@ -23,7 +23,16 @@ profiles:
     description: Une seule carte graphique avec beaucoup de mémoire partagée. Swap, analyse, niveau 3 (tête) et netteté sur la carte.
     settings:
       dml_placement: single           # une seule carte : tout dessus (split ne sert qu'avec deux cartes)
+      face_engine:                    # niveaux 1 et 2 : choisi au banc d'essai (bench_level.py --moteurs, Yamê 6 s)
+        swapper: hyperswap_1a_256     # le plus net et le moins de gris-bleu sur la barbe (0,43 s/image sur l'Arc)
+        pixel_boost: 512
+        occluder: xseg_1              # main, verre, micro devant le visage
+        landmarks: hrffa              # 68 points : visage collé plus stable
+        restorer: gpen_bfr_512        # option « netteté » : GPEN, plus net que CodeFormer sur ces visages
       levels:
+        face_tone:                    # peau éclaircie sans décaler ses couleurs : sinon gris et bleu-vert sur peau foncée
+          tone_wb_compensation: 0
+          tone_max_shift: 0
         head:
           device: gpu                 # générateur LivePortrait sur la carte (~3× plus rapide que le processeur)
           split_gpu_work: true        # gardé : la carte Arc affiche aussi l'écran, un gros bloc trop long ferait clignoter
@@ -32,6 +41,7 @@ profiles:
           local:
             enabled: true             # niveau 4 aussi sur ce PC (Wan2.2-Animate dans ComfyUI), au choix avec le Space
       render:
+        swap_color_mode: transfer     # couleur du visage généré : moyennes ET contrastes de la peau d'origine, sans plafond
         restore_device: gpu           # option « netteté » sur la carte : la mémoire partagée suffit largement
         default_sec_per_frame: 1.0    # estimation CPU (16 cœurs) avant le premier rendu mesuré
 # DirectML sur un portable à deux cartes : split = le swap sur la carte la plus puissante (mémoire dédiée),
@@ -161,6 +171,7 @@ render:
   preset: veryfast
   similarity_threshold: 0.28   # similarité cosinus minimale avec le visage cible
   smoothing: 0.6               # EMA des landmarks et de la boîte du visage (0 = aucun lissage, 0.9 = très lissé)
+  swap_color_mode: median      # median = décalage plafonné ; transfer = moyennes et contrastes de la peau (profil max)
   swap_color_match: 1.0        # visage généré ramené sur la couleur du visage d'origine (0 = couleur brute d'inswapper)
   swap_color_smoothing: 0.8    # lissage de cette correction d'une image à l'autre
   swap_mask_erode: 0.1         # bord du visage collé : marge retirée (fraction du visage aligné)…

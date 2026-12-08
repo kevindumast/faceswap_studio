@@ -62,7 +62,7 @@ class SwapState:
         self.shift: np.ndarray | None = None
 
 
-def color_shift(fake: np.ndarray, original: np.ndarray) -> np.ndarray | None:
+def color_shift(fake: np.ndarray, original: np.ndarray, max_shift: np.ndarray = MAX_SHIFT) -> np.ndarray | None:
     """Écart LAB (médianes) qui ramène le visage généré sur la couleur du visage d'origine, borné."""
     zone = color_zone()
     lab_f = cv2.cvtColor(fake, cv2.COLOR_BGR2LAB).astype(np.float32)[zone]
@@ -71,7 +71,57 @@ def color_shift(fake: np.ndarray, original: np.ndarray) -> np.ndarray | None:
     if usable.sum() < zone.sum() * 0.5:
         return None
     shift = np.median(lab_o[usable], axis=0) - np.median(lab_f[usable], axis=0)
-    return np.clip(shift, -MAX_SHIFT, MAX_SHIFT)
+    return np.clip(shift, -max_shift, max_shift)
+
+
+@lru_cache(maxsize=4)
+def stats_zone(size: int) -> np.ndarray:
+    """Peau du visage aligné pour les statistiques de couleur : ovale sans les yeux (verres, reflets) ni la bouche."""
+    m = np.zeros((SIZE, SIZE), np.uint8)
+    cv2.ellipse(m, (64, 72), (34, 46), 0, 0, 360, 1, -1)
+    cv2.rectangle(m, (28, 40), (100, 60), 0, -1)        # yeux et lunettes
+    cv2.ellipse(m, (64, 94), (18, 9), 0, 0, 360, 0, -1)  # bouche (dents, langue)
+    return cv2.resize(m, (size, size), interpolation=cv2.INTER_NEAREST).astype(bool)
+
+
+def _skin_lab(img: np.ndarray) -> np.ndarray | None:
+    """Pixels LAB de la peau d'un visage aligné (BiSeNet : peau et nez), hors barbe et zones d'ombre : on garde la
+    partie claire (30e au 97e centile de luminosité), présente aussi bien sur un visage barbu que glabre."""
+    from . import parsing
+
+    small = cv2.resize(img, (OCCLUSION_SIZE, OCCLUSION_SIZE), interpolation=cv2.INTER_AREA)
+    try:
+        skin = parsing.mask(parsing.parse(small), (parsing.SKIN, parsing.NOSE)).astype(bool)
+    except ModelsMissing:
+        skin = stats_zone(OCCLUSION_SIZE)
+    lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.float32)[skin]
+    lab = lab[(lab[:, 0] > 12) & (lab[:, 0] < 245)]
+    if len(lab) < 600:
+        return None
+    lo, hi = np.percentile(lab[:, 0], [30, 97])
+    return lab[(lab[:, 0] >= lo) & (lab[:, 0] <= hi)]
+
+
+def color_transfer_params(fake: np.ndarray, original: np.ndarray) -> np.ndarray | None:
+    """Transfert LAB complet (Reinhard) : moyennes ET contrastes de la peau d'origine, sans plafond.
+
+    Le décalage de médianes plafonné (color_shift) suffit entre peaux proches ; entre une peau claire et une peau très
+    foncée, il laisse un visage plus clair que le cou, et une barbe générée gris-bleu. Ici chaque canal L, a, b du
+    visage généré prend la moyenne et l'écart-type de la peau d'origine (écart-type borné : ×0,5 à ×2), mesurés sur
+    la peau seule (segmentation), pas sur la bouche ouverte, les lunettes ni la barbe.
+    Renvoie [moyenne générée, moyenne d'origine, gain] (3×3), lissable d'une image à l'autre."""
+    lab_f, lab_o = _skin_lab(fake), _skin_lab(original)
+    if lab_f is None or lab_o is None:
+        return None
+    gain = np.clip(lab_o.std(0) / np.maximum(lab_f.std(0), 1.0), 0.5, 2.0)
+    return np.stack([lab_f.mean(0), lab_o.mean(0), gain])
+
+
+def _transfer_lab(img: np.ndarray, params: np.ndarray, weight: np.ndarray) -> np.ndarray:
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
+    target = (lab - params[0]) * params[2] + params[1]
+    lab += weight * (target - lab)
+    return cv2.cvtColor(np.clip(lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
 
 
 @lru_cache(maxsize=4)
@@ -126,7 +176,8 @@ def swap_face(frame: np.ndarray, target_face, source_face, state: SwapState | No
     fake, M = face_engine.generate(frame, target_face, source_face)   # côté 128 (inswapper) à 512 (pixel boost)
     n = fake.shape[0]
     strength = float(rcfg.get("swap_color_match", 1.0))
-    if strength > 0:
+    transfer = rcfg.get("swap_color_mode", "median") == "transfer"
+    if strength > 0 and not transfer:
         # Couleur mesurée dans l'espace aligné 128 (zones des joues et du nez définies à cette taille).
         original = cv2.warpAffine(frame, M * (SIZE / n), (SIZE, SIZE), borderValue=0.0)
         small = fake if n == SIZE else cv2.resize(fake, (SIZE, SIZE), interpolation=cv2.INTER_AREA)
@@ -151,6 +202,21 @@ def swap_face(frame: np.ndarray, target_face, source_face, state: SwapState | No
             restored = cv2.addWeighted(restored, blend, up, 1.0 - blend, 0.0)
         M = M * (restored.shape[0] / n)  # le collage se fait maintenant depuis un visage plus grand (même cadrage)
         fake = restored
+    if strength > 0 and transfer:
+        # Après la netteté : les restaurateurs (GPEN, CodeFormer) ramènent la peau vers un teint « moyen » plus clair.
+        # Mesuré à la taille finale (peau sans yeux ni bouche), lissé d'une image à l'autre.
+        n = fake.shape[0]
+        original = cv2.warpAffine(frame, M, (n, n), borderValue=0.0)
+        params = color_transfer_params(fake, original)
+        if state is not None:
+            if params is None:
+                params = state.shift
+            elif state.shift is not None and state.shift.shape == params.shape:
+                s = float(rcfg.get("swap_color_smoothing", 0.8))
+                params = s * state.shift + (1 - s) * params
+            state.shift = params
+        if params is not None:
+            fake = _transfer_lab(fake, params, strength * face_zone(n))
     mask = paste_mask(float(rcfg.get("swap_mask_erode", 0.1)), float(rcfg.get("swap_mask_blur", 0.02)), fake.shape[0])
     occlusion = occlusion_mask(frame, base_M, fake.shape[0]) if rcfg.get("occlusion_mask", True) else None
     if occlusion is not None:

@@ -169,7 +169,8 @@ def block_graph(folder: str, w: int, h: int, steps: int, seed: int, offset: int,
                                                    "sampler_name": "euler", "scheduler": "simple", "positive": ["anim", 0],
                                                    "negative": ["anim", 1], "latent_image": ["anim", 2], "denoise": 1.0}},
         "trim": {"class_type": "TrimVideoLatent", "inputs": {"samples": ["ks", 0], "trim_amount": ["anim", 3]}},
-        "dec": {"class_type": "VAEDecode", "inputs": {"samples": ["trim", 0], "vae": ["vae", 0]}},
+        "dec": {"class_type": "VAEDecodeTiled", "inputs": {"samples": ["trim", 0], "vae": ["vae", 0],
+                                                       "tile_size": 512, "overlap": 64, "temporal_size": 32, "temporal_overlap": 8}},
         "mk": {"class_type": "CreateVideo", "inputs": {"images": ["dec", 0], "fps": float(FPS)}},
         "save": {"class_type": "SaveVideo", "inputs": {"video": ["mk", 0], "filename_prefix": prefix, "format": "mp4", "codec": "h264"}},
     }
@@ -181,6 +182,7 @@ def block_graph(folder: str, w: int, h: int, steps: int, seed: int, offset: int,
 
 def run_block(graph: dict, on_step) -> Path:
     pid = _post("/prompt", {"prompt": graph})["prompt_id"]
+    idle = 0
     while True:
         time.sleep(2)
         hist = _get(f"/history/{pid}").get(pid)
@@ -198,7 +200,11 @@ def run_block(graph: dict, on_step) -> Path:
                 f = files[0]
                 return ROOT / "ComfyUI" / "output" / f.get("subfolder", "") / f["filename"]
         queue = _get("/queue")
-        running = queue.get("queue_running", [])
+        running = queue.get("queue_running", []) or queue.get("queue_pending", [])
+        # Thread de calcul de ComfyUI mort (mémoire épuisée) : plus rien en cours, et pas de résultat → on abandonne.
+        idle = 0 if running else idle + 1
+        if idle > 30:
+            raise RuntimeError("ComfyUI ne calcule plus (mémoire épuisée ?)")
         on_step(bool(running))
 
 
