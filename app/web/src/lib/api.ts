@@ -284,6 +284,8 @@ export type ZeroGPUSettings = {
   character_configured: boolean;
   character_tested: boolean;
 };
+/** Profils de matériel (section profiles de config.yaml) ; active = celui de ce PC. */
+export type EngineProfiles = { active: string; items: { id: string; label: string; description: string }[] };
 export type SpaceKind = "faces" | "character";
 /** État d'un Space lu chez Hugging Face (sans quota) ; waking_since = début du réveil (secondes epoch). */
 export type SpaceState = {
@@ -462,7 +464,8 @@ export const api = {
     request<Person>("POST", `/api/people/photos/pending/${rid}/assign`, { target, name, ...(box ? { box } : {}) }),
 
   // Moteur : Space ZeroGPU (le jeton et la clé ne reviennent jamais au navigateur)
-  settings: () => request<{ zerogpu: ZeroGPUSettings }>("GET", "/api/settings"),
+  settings: () => request<{ zerogpu: ZeroGPUSettings; profiles: EngineProfiles }>("GET", "/api/settings"),
+  saveProfile: (id: string) => request<{ profiles: EngineProfiles }>("PUT", "/api/settings/profile", { id }),
   saveZeroGPU: (body: { space: string; token?: string; key?: string; character_space?: string }) =>
     request<{ zerogpu: ZeroGPUSettings }>("PUT", "/api/settings/zerogpu", body),
   clearZeroGPU: () => request<{ zerogpu: ZeroGPUSettings }>("DELETE", "/api/settings/zerogpu"),

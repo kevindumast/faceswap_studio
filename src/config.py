@@ -26,11 +26,60 @@ class Config(dict):
         return p if p.is_absolute() else ROOT / p
 
 
-@lru_cache(maxsize=1)
-def load_config() -> Config:
+PROFILE_FILE = "profil_moteur.txt"   # dans data/ (propre à chaque PC, jamais versionné)
+
+
+def _merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for key, value in (over or {}).items():
+        out[key] = _merge(out[key], value) if isinstance(value, dict) and isinstance(out.get(key), dict) else value
+    return out
+
+
+def _raw() -> dict:
     path = Path(os.environ.get("FACESWAP_CONFIG", ROOT / "config.yaml"))
     with open(path, encoding="utf-8") as f:
-        return Config(yaml.safe_load(f))
+        return yaml.safe_load(f)
+
+
+def _profile_path(raw: dict) -> Path:
+    data = Path(raw["paths"]["data"])
+    return (data if data.is_absolute() else ROOT / data) / PROFILE_FILE
+
+
+def profile_list() -> list[dict]:
+    """Profils de matériel de config.yaml (section profiles), dans leur ordre."""
+    return [{"id": pid, "label": p.get("label", pid), "description": p.get("description", "")}
+            for pid, p in (_raw().get("profiles") or {}).items()]
+
+
+def active_profile(raw: dict | None = None) -> str:
+    """Profil choisi sur ce PC (panneau Moteur), sinon `profile` de config.yaml. Inconnu → réglages d'origine."""
+    raw = raw if raw is not None else _raw()
+    profiles = raw.get("profiles") or {}
+    path = _profile_path(raw)
+    chosen = path.read_text(encoding="utf-8").strip() if path.is_file() else str(raw.get("profile", ""))
+    return chosen if chosen in profiles else next(iter(profiles), "")
+
+
+def set_profile(pid: str) -> None:
+    raw = _raw()
+    if pid not in (raw.get("profiles") or {}):
+        raise KeyError(pid)
+    path = _profile_path(raw)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(pid, encoding="utf-8")
+    load_config.cache_clear()
+
+
+@lru_cache(maxsize=1)
+def load_config() -> Config:
+    """config.yaml, avec par-dessus les réglages du profil de matériel actif (section profiles)."""
+    raw = _raw()
+    pid = active_profile(raw)
+    cfg = _merge(raw, ((raw.get("profiles") or {}).get(pid) or {}).get("settings") or {})
+    cfg["active_profile"] = pid
+    return Config(cfg)
 
 
 _ACCELERATORS = {"cuda": "CUDAExecutionProvider", "dml": "DmlExecutionProvider"}

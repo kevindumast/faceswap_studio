@@ -14,10 +14,10 @@ from app.api.routes_faces import load_person_assets
 from app.worker.zerogpu_client import RemoteCancelled, ZeroGPUClient, wait_until_ready
 from src import media, review
 from src.character import Reference, choose_reference, face_ratio, measured_block_step, recompose
-from src.config import accelerator, load_config
+from src.config import accelerator, active_profile, load_config
 from src.levels import CHARACTER, FACE, make_strategy
 from src.pipeline import (Cancelled, Checkpoint, FaceMapping, Paused, RenderOptions, RenderStats, assemble, cut, finish,
-                          relative_targets, render_frames)
+                          relative_targets, render_frames, reset_sessions)
 
 
 def remote_payload(params: dict, mappings: list[FaceMapping], start: float, length: float) -> dict:
@@ -344,8 +344,17 @@ def remember_speed(level: str, engine: str, stats: RenderStats, faces: int) -> N
     db.set_meta(f"spf:{level}:{engine}", str(stats.sec_per_computed / factor))
 
 
+def follow_profile() -> None:
+    """Profil de matériel changé dans l'appli depuis le dernier rendu : config relue, modèles rechargés au bon endroit."""
+    if active_profile() != load_config().get("active_profile"):
+        load_config.cache_clear()
+        reset_sessions()
+        print(f"Profil de matériel : {load_config().get('active_profile')}", flush=True)
+
+
 def main() -> None:
     db.init()
+    print(f"Profil de matériel : {load_config().get('active_profile') or '(aucun)'}", flush=True)
     for j in db.all_rows("jobs", 500):
         if j["status"] in ("running", "cancelling", "pausing") and j["params"].get("review_step"):
             # Recalcul des corrections ou assemblage interrompu : les corrections restent marquées, à relancer.
@@ -365,6 +374,7 @@ def main() -> None:
             time.sleep(1)
             continue
         print(f"→ job {job['id']} ({job['params']['start']:.1f}–{job['params']['end']:.1f} s)", flush=True)
+        follow_profile()
         try:
             run_job(job)
             print(f"✓ job {job['id']}", flush=True)

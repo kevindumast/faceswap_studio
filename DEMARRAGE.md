@@ -59,6 +59,16 @@ Revenir au CPU : `.\scripts\activer_gpu.ps1 -Cpu`
 La pastille en haut à droite du site indique le moteur utilisé : « Moteur prêt · Carte graphique · MX450 + Iris Xe ».
 À relancer après une réinstallation des dépendances (`uv pip install -e .`), qui remet la version CPU.
 
+### Profil de matériel (un réglage par PC)
+
+Pastille du moteur → « Profil de ce PC » :
+
+- **Portable MX450 + Iris Xe (réglages d'origine)** : le défaut, prudent pour une carte de 2 Go.
+- **Pleine puissance (Core Ultra + Arc, 64 Go)** : tout sur la carte, y compris le niveau 3 (tête entière) et la netteté.
+
+Le choix est enregistré dans `data/profil_moteur.txt` sur ce PC uniquement : les autres PC gardent le leur.
+Les réglages de chaque profil sont dans `config.yaml`, section `profiles`.
+
 ## GPU distant ZeroGPU (optionnel)
 
 Un Space privé sur Hugging Face (GPU 48 Go, 5 min/jour en gratuit, 40 en PRO). Indispensable pour le niveau 4.

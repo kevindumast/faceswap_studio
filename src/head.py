@@ -335,6 +335,20 @@ def _median_lab(img: np.ndarray, mask: np.ndarray) -> np.ndarray | None:
     return np.median(cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)[mask], axis=0)
 
 
+def _match_plate(plate: np.ndarray, dst: np.ndarray, hole: np.ndarray, labels: np.ndarray) -> np.ndarray:
+    """Fond médian recalé sur la lumière de CETTE image. Le fond médian vient de 24 images de tout l'extrait : si la
+    caméra zoome ou glisse lentement devant un fond en dégradé (studio type COLORS), il reste assez régulier pour
+    passer le contrôle de build_plate, mais sa teinte à cet endroit diffère de l'image en cours, et le trou laissé par
+    l'ancienne tête apparaît en tache plus claire ou plus sombre. On mesure l'écart sur le fond visible juste autour
+    du trou et on l'applique au fond médian."""
+    ring = cv2.dilate(hole.astype(np.uint8), np.ones((41, 41), np.uint8)).astype(bool) & ~hole.astype(bool)
+    ring &= labels == P.BACKGROUND
+    if ring.sum() < 400:
+        return plate
+    diff = np.median(dst[ring].astype(np.float32) - plate[ring].astype(np.float32), axis=0)
+    return (plate.astype(np.float32) + diff).clip(0, 255).astype(np.uint8)
+
+
 class HeadEngine:
     """Remplace la tête d'un visage suivi, image après image."""
 
@@ -408,7 +422,7 @@ class HeadEngine:
             hole = cv2.dilate(hole.astype(np.uint8), np.ones((7, 7), np.uint8))
             # Caméra qui bouge (pas de fond fixe) : LaMa reconstruit le décor sur cette image ; l'effaceur rapide
             # d'OpenCV, lui, étale une bouillie grise sur un trou de la taille d'une tête.
-            background = plate if plate is not None else inpaint(
+            background = _match_plate(plate, dst, hole, labels) if plate is not None else inpaint(
                 dst, cv2.dilate(old.astype(np.uint8), np.ones((15, 15), np.uint8)))
             hole_alpha = cv2.GaussianBlur(hole.astype(np.float32), (0, 0), 2.0) * (1 - alpha)
             filled = (background * hole_alpha[..., None] + dst * (1 - hole_alpha[..., None])).astype(np.uint8)

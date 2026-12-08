@@ -8,6 +8,29 @@
 # Passer ce PC sur la carte graphique : scripts\activer_gpu.ps1 (retour au CPU : scripts\activer_gpu.ps1 -Cpu)
 device: auto
 cuda_device_id: 0
+
+# Profils de matériel : chaque PC choisit le sien dans l'appli (pastille du moteur → « Profil de ce PC »), choix
+# enregistré dans data/profil_moteur.txt (propre au PC). Sans choix : `profile` ci-dessous.
+# Un profil ne liste que les réglages qu'il change par rapport au reste de ce fichier.
+profile: portable
+profiles:
+  portable:
+    label: Portable MX450 + Iris Xe (réglages d'origine)
+    description: Prudent pour une petite carte de 2 Go. Niveau 3 et netteté sur le processeur, analyse sur la 2e carte.
+    settings: {}            # = tout ce fichier tel quel
+  max:
+    label: Pleine puissance (Core Ultra + Arc, 64 Go)
+    description: Une seule carte graphique avec beaucoup de mémoire partagée. Swap, analyse, niveau 3 (tête) et netteté sur la carte.
+    settings:
+      dml_placement: single           # une seule carte : tout dessus (split ne sert qu'avec deux cartes)
+      levels:
+        head:
+          device: gpu                 # générateur LivePortrait sur la carte (~3× plus rapide que le processeur)
+          split_gpu_work: true        # gardé : la carte Arc affiche aussi l'écran, un gros bloc trop long ferait clignoter
+          sec_per_frame_gpu: 3.0      # estimation, recalée après le 1er rendu
+      render:
+        restore_device: gpu           # option « netteté » sur la carte : la mémoire partagée suffit largement
+        default_sec_per_frame: 1.0    # estimation CPU (16 cœurs) avant le premier rendu mesuré
 # DirectML sur un portable à deux cartes : split = le swap sur la carte la plus puissante (mémoire dédiée),
 # l'analyse (détection, identité, segmentation) sur l'autre. ×3,5 plus rapide que tout sur la MX450 (2 Go saturés).
 dml_placement: split
