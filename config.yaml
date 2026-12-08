@@ -144,6 +144,9 @@ levels:
       port: 8188
       retries: 3                # relances de ComfyUI après un plantage de la carte (reprise au bloc interrompu)
       max_s: 30                 # durée maximale d'un extrait (≈ 15 min par seconde en 720p)
+      head_unet: Wan2.2-Animate-14B-Q8_0.gguf   # niveau 3 « tête par Wan »
+      head_size: 512            # côté du carré généré autour de la tête
+      head_steps: 6             # 6 étapes : forme des cheveux et de la tête plus nette qu'à 4
 
 segment:
   min_s: 0.5            # la recherche des visages du passage (étape Visages) demande au moins 0,5 s

@@ -268,7 +268,7 @@ export type Status = {
       /** Personnes remplaçables par rendu : un passage GPU chacune. */
       max_people: number;
       /** Wan sur ce PC (null si indisponible) : durée max et secondes de calcul par seconde de vidéo (4 étapes). */
-      local: { max_s: number; s_per_s: Record<"480p" | "720p", number> } | null;
+      local: { max_s: number; s_per_s: Record<"480p" | "720p" | "head", number> } | null;
     };
   };
   example_url: string;

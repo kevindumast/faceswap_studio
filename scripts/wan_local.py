@@ -42,7 +42,7 @@ FPS = 30
 BLOCK = 77            # images par bloc de génération
 OVERLAP = 5           # images reprises du bloc précédent (continue_motion)
 RESOLUTIONS = {"480p": (832, 480), "720p": (1280, 720)}
-STEP_S = {"480p": 90, "720p": 480}   # durée typique d'une étape de bloc sur Arc B390 (mesurée), pour la progression
+STEP_S = {"480p": 90, "720p": 480, "head": 80}   # durée typique d'une étape de bloc sur Arc B390 (mesurée), pour la progression
 CKPT = ROOT / "preprocess_ckpt" / "process_checkpoint"
 FFMPEG = shutil.which("ffmpeg") or str(next((Path.home() / "AppData/Local/Microsoft/WinGet/Packages").glob("*FFmpeg*/**/bin/ffmpeg.exe")))
 UNET = "Wan2_2-Animate-14B_fp8_e4m3fn_scaled_KJ.safetensors"
@@ -149,7 +149,8 @@ def block_graph(folder: str, w: int, h: int, steps: int, seed: int, offset: int,
             "pose_video": ["pose", 0], "background_video": ["bg", 0], "character_mask": ["mask", 0],
             "continue_motion_max_frames": OVERLAP, "video_frame_offset": offset}
     g = {
-        "unet": {"class_type": "UNETLoader", "inputs": {"unet_name": UNET, "weight_dtype": "default"}},
+        "unet": ({"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": UNET}} if UNET.endswith(".gguf") else
+                 {"class_type": "UNETLoader", "inputs": {"unet_name": UNET, "weight_dtype": "default"}}),
         "lora": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["unet", 0], "lora_name": LORA, "strength_model": 1.0}},
         "shift": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["lora", 0], "shift": 5.0}},
         "clip": {"class_type": "CLIPLoader", "inputs": {"clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors", "type": "wan", "device": "default"}},
@@ -217,18 +218,116 @@ def main() -> None:
     if resolution not in RESOLUTIONS:
         raise RuntimeError(f"Résolution inconnue : {resolution}")
     steps, seed = int(payload.get("steps", 4)), int(payload.get("seed", 42))
+    global UNET
+    UNET = payload.get("unet") or UNET   # GGUF Q8 : même qualité que fp8, mais tient dans la mémoire (pas de pagination)
     w_len, h_len = (int(v) for v in (payload.get("mask_grid") or [1, 1]))
 
     frames = read_frames(clip, resolution)
     h, w = frames[0].shape[:2]
+    head = payload.get("mode") == "head"
     prep = work / "prep.json"
     if prep.is_file():      # reprise après un plantage : prétraitement déjà fait, on passe aux blocs
-        seen = json.loads(prep.read_text())["seen"]
+        info = json.loads(prep.read_text())
         mask_frames = read_rgb(work / "src_mask.mp4")
     else:
-        seen, mask_frames = preprocess(frames, payload, work, ref, w_len, h_len)
-        prep.write_text(json.dumps({"seen": seen}))
-    generate(frames, mask_frames, seen, work, w, h, steps, seed, resolution, out_video, out_mask, t0)
+        info = preprocess_head(frames, payload, work, ref) if head else \
+            {"seen": preprocess(frames, payload, work, ref, w_len, h_len)}
+        prep.write_text(json.dumps(info))
+        mask_frames = read_rgb(work / "src_mask.mp4")
+    if head:   # génération dans le carré de la tête, puis recollée dans l'image entière (masque adouci)
+        size = int(info["size"])
+        generated = generate(len(frames), work, size, size, steps, seed, "head")
+        full, full_masks = paste_square(frames, generated, mask_frames, info)
+        write_rgb(out_video, full)
+        write_rgb(out_mask, full_masks)
+    else:
+        generated = generate(len(frames), work, w, h, steps, seed, resolution)
+        write_rgb(out_video, generated)
+        write_rgb(out_mask, mask_frames[:len(generated)])
+    n = len(frames)
+    seen = info["seen"]
+    warnings = []
+    if seen < 0.8 * n:
+        warnings.append(f"Personne non détectée sur {n - seen}/{n} images : sa dernière position connue a été gardée.")
+    print("RESULT " + json.dumps({"frames": len(generated), "width": w, "height": h, "steps": steps, "mode": "head" if head
+                                  else "character", "resolution": resolution, "warnings": warnings,
+                                  "gpu_seconds": round(time.time() - t0, 1)}), flush=True)
+
+
+def head_box(meta, w: int, h: int, up: float = 1.1, side: float = 0.8, down: float = 0.5) -> np.ndarray:
+    """Rectangle de la tête : visage élargi (front et cheveux au-dessus, oreilles et dreads sur les côtés, cou)."""
+    f = np.asarray(meta["keypoints_face"])[1:, :2] * (w, h)
+    x0, y0 = f.min(0)
+    x1, y1 = f.max(0)
+    fw, fh = x1 - x0, y1 - y0
+    return np.array([x0 - side * fw, y0 - up * fh, x1 + side * fw, y1 + down * fh])
+
+
+def preprocess_head(frames, payload, work: Path, ref: Path) -> dict:
+    """Niveau 3 « tête par Wan » : carré fixe autour de la tête choisie sur tout l'extrait (pas de recadrage qui bouge),
+    ramené à `size` px ; dedans, squelette, visage, fond sans la tête et masque de la tête, image par image.
+    La photo de la personne est donnée en entier (en pied si possible) : Wan y prend mieux la ressemblance."""
+    h, w = frames[0].shape[:2]
+    size = int(payload.get("size", 512))
+    anchor = min(len(frames) - 1, round(float(payload["t"]) * FPS))
+    x1, y1, x2, y2 = payload["box"]
+    metas, seen = targeted_pose(frames, anchor, (x1 * w, y1 * h, x2 * w, y2 * h))
+    boxes = np.array([head_box(m, w, h) for m in metas])
+    bx0, by0 = np.percentile(boxes[:, :2], 2, axis=0)      # quelques images aberrantes n'agrandissent pas le carré
+    bx1, by1 = np.percentile(boxes[:, 2:], 98, axis=0)
+    side = int(min(max(bx1 - bx0, by1 - by0) * 1.25, w, h))
+    cx, cy = (bx0 + bx1) / 2, (by0 + by1) / 2 + 0.1 * side
+    x = int(np.clip(cx - side / 2, 0, w - side))
+    y = int(np.clip(cy - side / 2, 0, h - side))
+    k = size / side
+    crops = [cv2.resize(f[y:y + side, x:x + side], (size, size), interpolation=cv2.INTER_AREA) for f in frames]
+
+    stage("pose", 0, 1)
+    pose2d = Pose2d(checkpoint=str(CKPT / "pose2d/vitpose_h_wholebody.onnx"),
+                    detector_checkpoint=str(CKPT / "det/yolov10m.onnx"), device="xpu")
+    cmetas = pose2d(crops)
+    del pose2d
+    faces, last = [], None
+    for c, m in zip(crops, cmetas):
+        fx1, fx2, fy1, fy2 = get_face_bboxes(np.asarray(m["keypoints_face"])[:, :2], scale=1.3, image_shape=(size, size))
+        crop = c[fy1:fy2, fx1:fx2]
+        last = cv2.resize(crop, (512, 512)) if crop.size else (last if last is not None else np.zeros((512, 512, 3), np.uint8))
+        faces.append(last)
+    refer = cv2.imread(str(ref))
+    if refer is None:
+        raise RuntimeError("Photo de la personne illisible.")
+    cv2.imwrite(str(work / "src_ref.png"), padding_resize(refer, size, size))
+    blank = np.zeros((size, size, 3), np.uint8)
+    poses = [draw_aapose_by_meta_new(blank.copy(), AAPoseMeta.from_humanapi_meta(m)) for m in cmetas]
+    masks, bgs = [], []
+    for c, b in zip(crops, boxes):
+        m = np.zeros((size, size), np.uint8)
+        mx0, my0, mx1, my1 = ((b - [x, y, x, y]) * k).astype(int)
+        m[max(0, my0):max(0, my1), max(0, mx0):max(0, mx1)] = 1
+        masks.append(np.repeat((m * 255)[:, :, None], 3, axis=2))
+        bgs.append(c * (1 - m[:, :, None]))
+    for name, seq in (("src_face", faces), ("src_pose", poses), ("src_bg", bgs), ("src_mask", masks)):
+        write_rgb(work / f"{name}.mp4", seq)
+    stage("pose", 1, 1)
+    return {"seen": seen, "x": x, "y": y, "side": side, "size": size}
+
+
+def paste_square(frames, generated, masks, info):
+    """Carré généré recollé dans l'image entière ; renvoie les images et le masque de la zone refaite (image entière)."""
+    x, y, s = info["x"], info["y"], info["side"]
+    h, w = frames[0].shape[:2]
+    out, out_masks = [], []
+    for f, g, m in zip(frames, generated, masks):
+        g = cv2.resize(g, (s, s), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+        m = cv2.resize(m[:, :, 0], (s, s)).astype(np.float32) / 255
+        m = cv2.GaussianBlur(cv2.dilate(m, np.ones((9, 9), np.uint8)), (0, 0), s / 60)[:, :, None]
+        f = f.astype(np.float32)
+        f[y:y + s, x:x + s] = g * m + f[y:y + s, x:x + s] * (1 - m)
+        out.append(f.clip(0, 255).astype(np.uint8))
+        full = np.zeros((h, w), np.uint8)
+        full[y:y + s, x:x + s] = (m[:, :, 0] > 0.05).astype(np.uint8) * 255
+        out_masks.append(np.repeat(full[:, :, None], 3, axis=2))
+    return out, out_masks
 
 
 def preprocess(frames, payload, work: Path, ref: Path, w_len: int, h_len: int):
@@ -271,17 +370,17 @@ def preprocess(frames, payload, work: Path, ref: Path, w_len: int, h_len: int):
     for name, seq in (("src_face", faces), ("src_pose", poses), ("src_bg", bgs), ("src_mask", mask_frames)):
         write_rgb(work / f"{name}.mp4", seq)
     stage("mask", 1, 1)
-    return seen, mask_frames
+    return seen
 
 
-def generate(frames, mask_frames, seen, work: Path, w, h, steps, seed, resolution, out_video, out_mask, t0) -> None:
+def generate(n: int, work: Path, w, h, steps, seed, kind: str) -> list[np.ndarray]:
     """Génération par blocs (dossier d'entrée de ComfyUI : il ne lit que là). Chaque bloc fini est gardé dans le
     dossier de travail : après un plantage de la carte, la relance reprend au bloc suivant."""
     folder = f"faceswap_{work.name}"
     inp = ROOT / "ComfyUI" / "input" / folder
     shutil.rmtree(inp, ignore_errors=True)
     shutil.copytree(work, inp)
-    n = len(frames)
+    step_s = STEP_S[kind]
     blocks = 1 + max(0, math.ceil((n - BLOCK) / (BLOCK - OVERLAP)))
     total = blocks * steps
     generated: list[np.ndarray] = []
@@ -295,11 +394,11 @@ def generate(frames, mask_frames, seen, work: Path, w, h, steps, seed, resolutio
         if generated:
             write_rgb(inp / f"cont_{b}.mp4", generated[-OVERLAP:], crf=10)
             cont = f"cont_{b}.mp4"
-        ticks = [0]
+        started = time.time()
 
-        def on_step(running: bool, b=b, ticks=ticks) -> None:         # pas de progression fine : estimation au fil du temps
-            ticks[0] += 1
-            stage("generate", min(total - 1, b * steps + min(steps - 1, ticks[0] // 30)), total)
+        def on_step(running: bool, b=b, started=started) -> None:   # ComfyUI ne donne pas l'étape : estimée au temps passé
+            done = int((time.time() - started) / step_s)
+            stage("generate", min(total - 1, b * steps + min(steps - 1, done)), total)
 
         stage("generate", b * steps, total)
         path = run_block(block_graph(folder, w, h, steps, seed, len(generated), cont, f"faceswap/{work.name}_b{b}"), on_step)
@@ -307,16 +406,8 @@ def generate(frames, mask_frames, seen, work: Path, w, h, steps, seed, resolutio
         new = read_rgb(done_block)
         generated += new[OVERLAP:] if cont else new
     stage("generate", total, total)
-    generated = generated[:n]
-    write_rgb(out_video, generated)
-    write_rgb(out_mask, mask_frames[:len(generated)])
     shutil.rmtree(inp, ignore_errors=True)
-
-    warnings = []
-    if seen < 0.8 * n:
-        warnings.append(f"Personne non détectée sur {n - seen}/{n} images : sa dernière position connue a été gardée.")
-    print("RESULT " + json.dumps({"frames": len(generated), "width": w, "height": h, "blocks": blocks, "steps": steps,
-                                  "resolution": resolution, "warnings": warnings, "gpu_seconds": round(time.time() - t0, 1)}), flush=True)
+    return generated[:n]
 
 
 if __name__ == "__main__":

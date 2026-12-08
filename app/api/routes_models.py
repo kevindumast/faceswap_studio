@@ -80,7 +80,7 @@ def character_local_status() -> dict | None:
     local = load_config().get("levels", {}).get(CHARACTER, {}).get("local") or {}
     return {"max_s": float(local.get("max_s", 30)),
             "s_per_s": {res: float(db.get_meta(f"character_local_s_per_s:{res}") or character_local.DEFAULT_S_PER_S[res])
-                        for res in character_local.RESOLUTIONS}}
+                        for res in (*character_local.RESOLUTIONS, "head")}}
 
 
 def levels_status(available: tuple[str, ...]) -> dict:

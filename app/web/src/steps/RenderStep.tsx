@@ -120,6 +120,11 @@ function Setup(p: Props) {
   const localWan = character?.local ?? null;
   const [engine, setEngine] = useState<CharacterEngine>(() => (localWan ? "local" : "space"));
   const onLocal = isCharacter && engine === "local" && !!localWan;
+  // Niveau 3 sur le profil « Pleine puissance » : tête générée par Wan sur ce PC (ressemblance forte, cheveux compris),
+  // proposée d'office ; LivePortrait reste au choix (bien plus rapide).
+  const isHead = p.level === "head";
+  const [headWan, setHeadWan] = useState(() => !!localWan);
+  const onHeadWan = isHead && headWan && !!localWan;
   const [resolution, setResolution] = useState<Resolution>(() =>
     localWan ? "720p" : p.status?.gpu.pro === false ? "360p" : "480p",
   );
@@ -164,7 +169,10 @@ function Setup(p: Props) {
   const localSeconds = onLocal
     ? len * (localWan!.s_per_s[resolution as "480p" | "720p"] ?? 900) * (steps / 4) * people + facePassSeconds + 120
     : 0;
-  const estimate = onLocal
+  const headWanSeconds = onHeadWan ? len * (localWan!.s_per_s.head ?? 260) * 1.5 + 120 : 0;   // 6 étapes = 1,5 × 4
+  const estimate = onHeadWan
+    ? headWanSeconds + (output === "full" ? fullExtra : 0)
+    : onLocal
     ? localSeconds + (output === "full" ? fullExtra : 0)
     : useGpu
     ? gpuSeconds + (isCharacter ? 90 + facePassSeconds : 60) + (output === "full" ? fullExtra : 0)
@@ -190,7 +198,8 @@ function Setup(p: Props) {
         ai_label: aiLabel,
         mappings: active.map(({ t, box, person }) => ({ t, box, person })),
         level: p.level,
-        use_gpu: useGpu || onLocal,
+        use_gpu: (useGpu || onLocal) && !isHead,
+        ...(onHeadWan ? { engine: "local" as const } : {}),
         ...(isCharacter ? { resolution, steps, relight, face_pass: facePass, engine: onLocal ? "local" : "space" } : {}),
         ...(isFaceLevel ? { restore } : {}),
         review: canReview && review,
@@ -449,7 +458,32 @@ function Setup(p: Props) {
               )}
             </div>
           )}
-          {onLocal ? null : info.localOnly ? (
+          {isHead && localWan && (
+            <div className="mt-4 border-t border-line pt-4">
+              <div className="mb-1 text-[13px] font-medium">Moteur de la tête</div>
+              <SegmentedControl
+                value={headWan ? "wan" : "liveportrait"}
+                onChange={(v) => setHeadWan(v === "wan")}
+                className="w-full"
+                options={[
+                  { value: "wan", label: "Wan · ressemblance forte" },
+                  { value: "liveportrait", label: "LivePortrait · rapide" },
+                ]}
+              />
+              <p className="mt-2 text-[13px] text-muted">
+                {headWan
+                  ? "Wan génère toute ta tête (cheveux, barbe, lunettes) d'après ta photo, en suivant les mouvements et l'expression. Une photo en pied donne la meilleure ressemblance."
+                  : "LivePortrait anime ta photo : rapide, mais la ressemblance et les cheveux sont moins fidèles."}
+              </p>
+              {headWan && (
+                <Notice tone="warn" className="mt-3">
+                  Sur ce PC, c'est long : ≈ {duration(headWanSeconds)} pour ce passage (≈ 6 min par seconde de vidéo). Les rendus lancés
+                  s'enchaînent la nuit et reprennent tout seuls si la carte décroche. Mise en veille de Windows sur « Jamais ».
+                </Notice>
+              )}
+            </div>
+          )}
+          {onLocal || onHeadWan ? null : info.localOnly ? (
             <Notice tone="info" className="mt-4">
               Ce niveau tourne sur le processeur de ce PC (pas sur ZeroGPU) : compte environ 8 s par image. Le décor caché par
               l'ancienne tête est reconstruit avant le rendu (~30 s de préparation).
@@ -660,7 +694,7 @@ const REVIEWED_STAGES: Stage[] = [{ key: "assemble", label: "Assemblage + son" }
 
 function stagesOf(j: Job): Stage[] {
   if (j.params.review_step) return j.params.review_step === "fix" ? FIX_STAGES : REVIEWED_STAGES;
-  if (j.params.level === "character")
+  if (j.params.level === "character" || j.params.engine === "local")
     return CHARACTER_STAGES.filter(
       (s) =>
         (s.key !== "face" || j.params.face_pass !== false) &&

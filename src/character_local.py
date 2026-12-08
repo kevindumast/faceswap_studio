@@ -26,7 +26,7 @@ RUNNER = ROOT / "scripts" / "wan_local.py"
 RESOLUTIONS = ("480p", "720p")
 # Secondes de calcul par seconde de vidéo, mesurées sur Core Ultra X7 358H + Arc B390 (4 étapes) ; recalées après
 # chaque rendu (meta character_local_s_per_s:<résolution>).
-DEFAULT_S_PER_S = {"480p": 245.0, "720p": 890.0}
+DEFAULT_S_PER_S = {"480p": 245.0, "720p": 890.0, "head": 260.0}   # head : niveau 3, 6 étapes ramenées à 4
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 

@@ -87,6 +87,9 @@ def check_level(level: str, use_gpu: bool, active_mappings: int, length: float =
     if level == CHARACTER and engine == "local":
         check_character_local(active_mappings, length, resolution)
         return
+    if level == HEAD and engine == "local":   # niveau 3 « tête par Wan » : même moteur local que le niveau 4
+        check_character_local(active_mappings, length, "720p")
+        return
     if level == CHARACTER and resolution == "720p":
         raise HTTPException(422, "Le 720p n'existe qu'avec le moteur local du niveau 4 (profil « Pleine puissance »).")
     if restore and level not in (FACE, FACE_TONE):

@@ -16,7 +16,7 @@ from src import character_local, media, review
 from src.character_local import LocalCancelled, LocalWanClient
 from src.character import Reference, choose_reference, face_ratio, measured_block_step, recompose
 from src.config import accelerator, active_profile, load_config
-from src.levels import CHARACTER, FACE, make_strategy
+from src.levels import CHARACTER, FACE, HEAD, make_strategy
 from src.pipeline import (Cancelled, Checkpoint, FaceMapping, Paused, RenderError, RenderOptions, RenderStats, assemble, cut,
                           finish,
                           relative_targets, render_frames, reset_sessions)
@@ -134,8 +134,10 @@ def run_character(job: dict, source: Path, opts: RenderOptions, mappings: list[F
     count = len(mappings)
     grid = [1, 1] if count == 1 else list(ccfg.get("mask_grid_multi", [4, 8]))
     local = relative_targets(mappings, opts.start, opts.end - opts.start)
-    resolution = params.get("resolution", "480p")
-    steps = int(params.get("steps") or ccfg.get("steps", 4))
+    head = params.get("level") == HEAD    # niveau 3 « tête par Wan » : seule la tête est générée, dans un carré
+    lcfg = ccfg.get("local") or {}
+    resolution = "720p" if head else params.get("resolution", "480p")
+    steps = int(params.get("steps") or (lcfg.get("head_steps", 6) if head else ccfg.get("steps", 4)))
     # Moteur local (ComfyUI sur ce PC, profil « Pleine puissance ») si le rendu l'a demandé, sinon le Space.
     local_engine = character_local.settings() if params.get("engine") == "local" else None
     if params.get("engine") == "local" and not local_engine:
@@ -146,6 +148,10 @@ def run_character(job: dict, source: Path, opts: RenderOptions, mappings: list[F
         step = progress if count == 1 else (lambda stage, done, total, k=k: progress(f"{stage}@{k}/{count}", done, total))
         payload = {"t": mapping.target["t"], "box": mapping.target["box"], "resolution": resolution, "steps": steps,
                    "relight": bool(params.get("relight", False)), "seed": 42, "mask_grid": grid}
+        if head:
+            payload |= {"mode": "head", "size": int(lcfg.get("head_size", 512)), "unet": lcfg.get("head_unet")}
+        elif lcfg.get("unet"):
+            payload["unet"] = lcfg["unet"]
         generated, mask = out / f"generated_{k}.mp4", out / f"generated_mask_{k}.mp4"
         if local_engine:
             try:
@@ -179,7 +185,7 @@ def run_character(job: dict, source: Path, opts: RenderOptions, mappings: list[F
             f.unlink(missing_ok=True)
         current = target
 
-    if params.get("face_pass", True):
+    if params.get("face_pass", not head):
         stats.warnings += face_pass(out / "swapped.mp4", local, out, progress, restore=True)
     progress("assemble", 0, 1)
     stats.swapped = stats.frames
@@ -191,7 +197,7 @@ def run_character(job: dict, source: Path, opts: RenderOptions, mappings: list[F
     # Temps GPU réel d'une étape de bloc (par passage, préparation déduite) : recale l'estimation avant rendu.
     per_pass = gpu_seconds / count
     if local_engine:   # sur ce PC : secondes de calcul par seconde de vidéo (préparation comprise), pour 4 étapes
-        db.set_meta(f"character_local_s_per_s:{resolution}",
+        db.set_meta(f"character_local_s_per_s:{'head' if head else resolution}",
                     str(per_pass / max(0.1, opts.end - opts.start) * 4 / max(1, steps)))
     else:
         db.set_meta(f"character_block_step_s:{resolution}",
@@ -322,7 +328,7 @@ def run_job(job: dict) -> None:
     else:  # ancien format : toutes les photos → un seul visage
         mappings = [FaceMapping(load_person_assets(set_id, None, level), target=params.get("target"))]
 
-    if level == CHARACTER:
+    if level == CHARACTER or (level == HEAD and params.get("engine") == "local"):
         # Niveau 4 : uniquement sur le Space « niveau 4 » (la case GPU est obligatoire, vérifiée à la création).
         stats, engine = run_character(job, Path(video["source"]), opts, mappings, out, progress), "zerogpu"
     elif params.get("use_gpu"):
