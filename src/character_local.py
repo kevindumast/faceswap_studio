@@ -69,7 +69,10 @@ class Comfy:
         log = open(ROOT / "data" / "comfyui.log", "ab")   # noqa: SIM115 (fermé avec le processus)
         self.proc = subprocess.Popen(
             [str(self.root / ".venv" / "Scripts" / "python.exe"), "-u", "main.py", "--listen", "127.0.0.1",
-             "--port", str(self.port), "--preview-method", "none", "--disable-auto-launch", "--disable-smart-memory"],
+             "--port", str(self.port), "--preview-method", "none", "--disable-auto-launch", "--disable-smart-memory",
+             # Carte intégrée : sa mémoire est celle du PC. Décharger le modèle « vers le processeur » le recopiait
+             # (18 Go de plus) et épuisait la mémoire à la fin de chaque bloc ; il reste chargé d'un bloc à l'autre.
+             "--highvram"],
             cwd=self.root / "ComfyUI", stdout=log, stderr=subprocess.STDOUT, creationflags=_NO_WINDOW)
         end = time.time() + timeout
         while time.time() < end:
