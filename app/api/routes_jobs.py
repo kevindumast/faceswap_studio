@@ -136,6 +136,31 @@ def check_character_local(active_mappings: int, length: float, resolution: str) 
         raise HTTPException(422, f"Le niveau 4 remplace 1 à {max_people} personnes par rendu (un passage chacune).")
 
 
+_GENERATE_SEEN: dict[str, tuple[float, int]] = {}   # rendu sur ce PC : (heure, étapes faites) au début de la génération
+
+
+def local_eta(job: dict, elapsed: float) -> float:
+    """Temps restant d'un rendu Wan sur ce PC. Pendant la génération : au rythme mesuré depuis son début (c'est elle qui
+    fixe la durée) ; avant : d'après les durées des rendus précédents (secondes de calcul par seconde de vidéo)."""
+    from src import character_local
+
+    params = job["params"]
+    head = params.get("level") == HEAD
+    key = "head" if head else params.get("resolution", "480p")
+    steps = int(params.get("steps") or (6 if head else 4))
+    s_per_s = float(db.get_meta(f"character_local_s_per_s:{key}") or character_local.DEFAULT_S_PER_S.get(key, 900))
+    length = max(0.0, float(params["end"]) - float(params["start"]))
+    planned = length * s_per_s * steps / 4 + 60
+    stage, done, total = (job["stage"] or "").split("@")[0], job["done"] or 0, job["total"] or 0
+    if stage != "generate" or not total:
+        return max(60.0, planned - elapsed)
+    t0, d0 = _GENERATE_SEEN.setdefault(job["id"], (time.time(), done))
+    if done > d0:
+        rate = (time.time() - t0) / (done - d0)
+        return rate * max(total - done, 0) + 60
+    return max(60.0, planned - elapsed)
+
+
 def public(job: dict) -> dict:
     base = f"/api/jobs/{job['id']}"
     done = job["status"] == "done"
@@ -147,6 +172,8 @@ def public(job: dict) -> dict:
     if job["status"] == "running" and job["stage"] in ("swap", "fix") and job["done"] and elapsed:
         rate = elapsed / job["done"]
         eta = rate * max(job["total"] - job["done"], 0) + 5
+    elif job["status"] == "running" and job["params"].get("engine") == "local" and elapsed:
+        eta = local_eta(job, elapsed)
     params.setdefault("mappings", [])
     params.setdefault("level", FACE)
     params.setdefault("use_gpu", False)

@@ -882,6 +882,8 @@ function Running({ job, video, worker }: { job: Job; video: Video; worker: boole
   const passLabel = passes > 1 ? `personne ${pass}/${passes}` : null;
   const queued = job.status === "queued";
   const remote = job.params.use_gpu;
+  // Niveaux 3-4 sur ce PC (Wan) : la vitesse par image de l'étape en cours ne dit rien du total, le temps restant oui.
+  const onPc = job.params.engine === "local";
   // Aperçu en direct seulement pour un rendu sur ce PC (le Space ne renvoie que le résultat final).
   const reviewStep = job.params.review_step;
   const hasPreview = !remote && !reviewStep && (stageKey === "swap" || stageKey === "assemble");
@@ -1007,9 +1009,11 @@ function Running({ job, video, worker }: { job: Job; video: Video; worker: boole
             </div>
             <div>
               {/* Corrections : toutes les images sont relues, seules les corrigées sont calculées (vitesse sans intérêt). */}
-              <div className="text-faint">{remote ? "Moteur" : reviewStep ? "Images relues" : "Vitesse"}</div>
+              <div className="text-faint">{remote || onPc ? "Moteur" : reviewStep ? "Images relues" : "Vitesse"}</div>
               <div className="font-mono tabular">
-                {remote
+                {onPc
+                  ? "Wan · ce PC"
+                  : remote
                   ? "ZeroGPU"
                   : reviewStep
                     ? `${job.done}/${job.total}`

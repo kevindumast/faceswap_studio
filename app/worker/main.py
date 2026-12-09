@@ -5,6 +5,7 @@ Pour un GPU distant, il suffit de lancer ce même worker sur la machine GPU avec
 """
 from __future__ import annotations
 
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -394,6 +395,13 @@ def main() -> None:
                 db.update("jobs", j["id"], status="paused", error="Interrompu (worker ou PC redémarré) : clique sur Reprendre. "
                           "Le calcul repart du dernier point enregistré (au plus ~2 min perdues).")
     print("Worker prêt, en attente de jobs…", flush=True)
+
+    def beat() -> None:   # signe de vie même pendant les étapes longues et muettes (démarrage de ComfyUI, modèles)
+        while True:
+            db.set_meta("worker_heartbeat", str(time.time()))
+            time.sleep(3)
+
+    threading.Thread(target=beat, daemon=True).start()
     while True:
         db.set_meta("worker_heartbeat", str(time.time()))
         job = db.claim_next_job()

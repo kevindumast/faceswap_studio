@@ -45,6 +45,15 @@ app.include_router(routes_people.router)
 app.include_router(routes_settings.router)
 
 
+
+def worker_alive(heartbeat: float) -> bool:
+    """Worker vivant : signe de vie récent. Un rendu sur ce PC (niveaux 3-4) passe par des étapes longues et muettes
+    (démarrage de ComfyUI, chargement du modèle) : tant que son moteur tourne, le worker n'est pas déclaré arrêté."""
+    age = time.time() - heartbeat
+    if age < 10:
+        return True
+    return age < 900 and any(j["params"].get("engine") == "local" for j in db.all_rows("jobs", 20) if j["status"] == "running")
+
 @app.get("/api/status")
 def status() -> dict:
     cfg = load_config()
@@ -62,7 +71,7 @@ def status() -> dict:
         "engine": engine,
         "ffmpeg": ffmpeg_ok,
         "models": (models / cfg.models.inswapper).is_file() and any((models / cfg.models.detector_pack).glob("*.onnx")),
-        "worker": time.time() - heartbeat < 10,
+        "worker": worker_alive(heartbeat),
         "segment": {"min_s": cfg.segment.min_s, "max_s": cfg.segment.max_s},
         "photos_max": cfg.photos.max,
         "fps_cap": float(cfg.render.get("fps_cap", 30)),
