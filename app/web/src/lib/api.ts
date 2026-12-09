@@ -136,6 +136,7 @@ export type JobParams = {
   level: Level;
   use_gpu: boolean;
   resolution?: Resolution;
+  engine?: CharacterEngine;
   /** Niveau 4 : étapes de génération (4 = modèle distillé), lumière du décor, visage refait net sur ce PC. */
   steps?: number;
   relight?: boolean;
@@ -151,7 +152,9 @@ export type JobParams = {
 };
 
 /** Niveau 4 : résolution à laquelle la personne est générée sur le Space (puis recollée sur la vidéo). */
-export type Resolution = "360p" | "480p";
+export type Resolution = "360p" | "480p" | "720p";
+/** Niveau 4 : Space ZeroGPU, ou Wan2.2-Animate sur ce PC (profil « Pleine puissance »). */
+export type CharacterEngine = "space" | "local";
 
 export type Job = {
   id: string;
@@ -264,6 +267,8 @@ export type Status = {
       gpu_s_per_block_step: Record<Resolution, number>;
       /** Personnes remplaçables par rendu : un passage GPU chacune. */
       max_people: number;
+      /** Wan sur ce PC (null si indisponible) : durée max et secondes de calcul par seconde de vidéo (4 étapes). */
+      local: { max_s: number; s_per_s: Record<"480p" | "720p" | "head", number> } | null;
     };
   };
   example_url: string;
@@ -284,6 +289,8 @@ export type ZeroGPUSettings = {
   character_configured: boolean;
   character_tested: boolean;
 };
+/** Profils de matériel (section profiles de config.yaml) ; active = celui de ce PC. */
+export type EngineProfiles = { active: string; items: { id: string; label: string; description: string }[] };
 export type SpaceKind = "faces" | "character";
 /** État d'un Space lu chez Hugging Face (sans quota) ; waking_since = début du réveil (secondes epoch). */
 export type SpaceState = {
@@ -394,6 +401,33 @@ function upload<T>(url: string, form: FormData, onProgress?: (frac: number) => v
   });
 }
 
+/** Cockpit d'un rendu Wan sur ce PC : blocs, étape d'échantillonnage, phase (voir routes_jobs.wan_progress). */
+export interface WanProgress {
+  blocks_total: number | null;
+  blocks: { index: number; done_at: number; seconds: number | null }[];
+  steps: number;
+  phase: string;
+  step: { done: number; total: number; elapsed: string; remaining: string; s_per_it: number | null } | null;
+  log_age: number | null;
+  block_mean_s: number | null;
+  generation_started: number | null;
+}
+
+/** Mesures de la machine, une par seconde (10 dernières minutes). Mémoires en Go. */
+export interface MetricPoint {
+  t: number;
+  cpu: number;
+  gpu: number;
+  gpu_mem: number;
+  ram: number;
+  commit: number;
+  commit_limit: number;
+}
+export interface SystemMetrics {
+  ram_total: number;
+  points: MetricPoint[];
+}
+
 export const api = {
   status: () => request<Status>("GET", "/api/status"),
   installModels: (group: string) => request<{ ready: boolean }>("POST", `/api/models/${group}/download`),
@@ -462,7 +496,8 @@ export const api = {
     request<Person>("POST", `/api/people/photos/pending/${rid}/assign`, { target, name, ...(box ? { box } : {}) }),
 
   // Moteur : Space ZeroGPU (le jeton et la clé ne reviennent jamais au navigateur)
-  settings: () => request<{ zerogpu: ZeroGPUSettings }>("GET", "/api/settings"),
+  settings: () => request<{ zerogpu: ZeroGPUSettings; profiles: EngineProfiles }>("GET", "/api/settings"),
+  saveProfile: (id: string) => request<{ profiles: EngineProfiles }>("PUT", "/api/settings/profile", { id }),
   saveZeroGPU: (body: { space: string; token?: string; key?: string; character_space?: string }) =>
     request<{ zerogpu: ZeroGPUSettings }>("PUT", "/api/settings/zerogpu", body),
   clearZeroGPU: () => request<{ zerogpu: ZeroGPUSettings }>("DELETE", "/api/settings/zerogpu"),
@@ -473,6 +508,8 @@ export const api = {
 
   jobs: () => request<Job[]>("GET", "/api/jobs"),
   job: (id: string) => request<Job>("GET", `/api/jobs/${id}`),
+  wanProgress: (id: string) => request<WanProgress>("GET", `/api/jobs/${id}/wan`),
+  systemMetrics: (since = 0) => request<SystemMetrics>("GET", `/api/system/metrics?since=${since}`),
   createJob: (body: JobParams & { video_id: string; face_set_id: string; consent: boolean }) =>
     request<Job>("POST", "/api/jobs", body),
   cancelJob: (id: string) => request<Job>("POST", `/api/jobs/${id}/cancel`),

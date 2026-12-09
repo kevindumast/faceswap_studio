@@ -13,10 +13,15 @@ from pydantic import BaseModel
 
 from app import db
 from app.worker import zerogpu_client as zg
+from src.config import active_profile, profile_list, set_profile
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 SPACE_RE = re.compile(r"^([\w.-]+/[\w.-]+|https?://\S+)$")
+
+
+class ProfileIn(BaseModel):
+    id: str
 
 
 class ZeroGPUIn(BaseModel):
@@ -40,9 +45,26 @@ def public() -> dict:
             "character_tested": bool(s["character_space"]) and db.get_meta("zerogpu_character_tested") == s["character_space"]}
 
 
+def profiles() -> dict:
+    return {"active": active_profile(), "items": profile_list()}
+
+
 @router.get("")
 def get_settings() -> dict:
-    return {"zerogpu": public()}
+    return {"zerogpu": public(), "profiles": profiles()}
+
+
+@router.put("/profile")
+def save_profile(body: ProfileIn) -> dict:
+    """Profil de matériel de ce PC. L'API recharge ses modèles tout de suite, le worker au début du prochain rendu."""
+    from src.pipeline import reset_sessions
+
+    try:
+        set_profile(body.id)
+    except KeyError as exc:
+        raise HTTPException(422, f"Profil inconnu : {body.id}") from exc
+    reset_sessions()
+    return {"profiles": profiles()}
 
 
 @router.put("/zerogpu")

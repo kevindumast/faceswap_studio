@@ -5,6 +5,7 @@ Pour un GPU distant, il suffit de lancer ce même worker sur la machine GPU avec
 """
 from __future__ import annotations
 
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -12,12 +13,14 @@ from pathlib import Path
 from app import db
 from app.api.routes_faces import load_person_assets
 from app.worker.zerogpu_client import RemoteCancelled, ZeroGPUClient, wait_until_ready
-from src import media, review
+from src import character_local, media, review
+from src.character_local import LocalCancelled, LocalWanClient
 from src.character import Reference, choose_reference, face_ratio, measured_block_step, recompose
-from src.config import accelerator, load_config
-from src.levels import CHARACTER, FACE, make_strategy
-from src.pipeline import (Cancelled, Checkpoint, FaceMapping, Paused, RenderOptions, RenderStats, assemble, cut, finish,
-                          relative_targets, render_frames)
+from src.config import accelerator, active_profile, load_config
+from src.levels import CHARACTER, FACE, HEAD, make_strategy
+from src.pipeline import (Cancelled, Checkpoint, FaceMapping, Paused, RenderError, RenderOptions, RenderStats, assemble, cut,
+                          finish,
+                          relative_targets, render_frames, reset_sessions)
 
 
 def remote_payload(params: dict, mappings: list[FaceMapping], start: float, length: float) -> dict:
@@ -132,27 +135,45 @@ def run_character(job: dict, source: Path, opts: RenderOptions, mappings: list[F
     count = len(mappings)
     grid = [1, 1] if count == 1 else list(ccfg.get("mask_grid_multi", [4, 8]))
     local = relative_targets(mappings, opts.start, opts.end - opts.start)
-    resolution = params.get("resolution", "480p")
-    steps = int(params.get("steps") or ccfg.get("steps", 4))
+    head = params.get("level") == HEAD    # niveau 3 « tête par Wan » : seule la tête est générée, dans un carré
+    lcfg = ccfg.get("local") or {}
+    resolution = "720p" if head else params.get("resolution", "480p")
+    steps = int(params.get("steps") or (lcfg.get("head_steps", 6) if head else ccfg.get("steps", 4)))
+    # Moteur local (ComfyUI sur ce PC, profil « Pleine puissance ») si le rendu l'a demandé, sinon le Space.
+    local_engine = character_local.settings() if params.get("engine") == "local" else None
+    if params.get("engine") == "local" and not local_engine:
+        raise RenderError("Le moteur local du niveau 4 n'est pas disponible sur ce PC (profil « Pleine puissance »).")
     gpu_seconds = 0.0
     for k, (mapping, reference) in enumerate(zip(local, references), start=1):
         # Étapes d'un passage : « generate@2/2 » = 2e personne sur 2 (rien d'ajouté s'il n'y en a qu'une).
         step = progress if count == 1 else (lambda stage, done, total, k=k: progress(f"{stage}@{k}/{count}", done, total))
         payload = {"t": mapping.target["t"], "box": mapping.target["box"], "resolution": resolution, "steps": steps,
                    "relight": bool(params.get("relight", False)), "seed": 42, "mask_grid": grid}
+        if head:
+            payload |= {"mode": "head", "size": int(lcfg.get("head_size", 512)), "unet": lcfg.get("head_unet")}
+        elif lcfg.get("unet"):
+            payload["unet"] = lcfg["unet"]
         generated, mask = out / f"generated_{k}.mp4", out / f"generated_mask_{k}.mp4"
-        try:
-            wake_space("character", job["id"], step)
-            client = ZeroGPUClient.from_settings("character")
-            remote = client.replace(current, reference.path, payload, generated, mask,
-                                    should_cancel=lambda: db.job_status(job["id"]) == "cancelling",
-                                    on_stage=remote_stages(step, CHARACTER_STEPS))
-        except RemoteCancelled as exc:
-            raise Cancelled() from exc
-        used = float(remote.get("gpu_seconds", 0))
-        gpu_seconds += used
-        today = time.strftime("%Y-%m-%d")
-        db.set_meta(f"zerogpu_used:{today}", str(float(db.get_meta(f"zerogpu_used:{today}") or 0) + used))
+        if local_engine:
+            try:
+                remote = LocalWanClient(local_engine).replace(
+                    current, reference.path, payload, generated, mask,
+                    should_cancel=lambda: db.job_status(job["id"]) == "cancelling", progress=step)
+            except LocalCancelled as exc:
+                raise Cancelled() from exc
+        else:
+            try:
+                wake_space("character", job["id"], step)
+                client = ZeroGPUClient.from_settings("character")
+                remote = client.replace(current, reference.path, payload, generated, mask,
+                                        should_cancel=lambda: db.job_status(job["id"]) == "cancelling",
+                                        on_stage=remote_stages(step, CHARACTER_STEPS))
+            except RemoteCancelled as exc:
+                raise Cancelled() from exc
+            today = time.strftime("%Y-%m-%d")
+            used = float(remote.get("gpu_seconds", 0))
+            db.set_meta(f"zerogpu_used:{today}", str(float(db.get_meta(f"zerogpu_used:{today}") or 0) + used))
+        gpu_seconds += float(remote.get("gpu_seconds", 0))
         prefix = f"Personne {k} : " if count > 1 else ""
         stats.warnings += [prefix + w for w in remote.get("warnings", [])]
 
@@ -165,7 +186,7 @@ def run_character(job: dict, source: Path, opts: RenderOptions, mappings: list[F
             f.unlink(missing_ok=True)
         current = target
 
-    if params.get("face_pass", True):
+    if params.get("face_pass", not head):
         stats.warnings += face_pass(out / "swapped.mp4", local, out, progress, restore=True)
     progress("assemble", 0, 1)
     stats.swapped = stats.frames
@@ -176,8 +197,12 @@ def run_character(job: dict, source: Path, opts: RenderOptions, mappings: list[F
     stats.sec_per_computed = gpu_seconds / max(1, stats.frames)
     # Temps GPU réel d'une étape de bloc (par passage, préparation déduite) : recale l'estimation avant rendu.
     per_pass = gpu_seconds / count
-    db.set_meta(f"character_block_step_s:{resolution}",
-                str(measured_block_step(per_pass, max(0.1, opts.end - opts.start), steps)))
+    if local_engine:   # sur ce PC : secondes de calcul par seconde de vidéo (préparation comprise), pour 4 étapes
+        db.set_meta(f"character_local_s_per_s:{'head' if head else resolution}",
+                    str(per_pass / max(0.1, opts.end - opts.start) * 4 / max(1, steps)))
+    else:
+        db.set_meta(f"character_block_step_s:{resolution}",
+                    str(measured_block_step(per_pass, max(0.1, opts.end - opts.start), steps)))
     return stats
 
 
@@ -304,7 +329,7 @@ def run_job(job: dict) -> None:
     else:  # ancien format : toutes les photos → un seul visage
         mappings = [FaceMapping(load_person_assets(set_id, None, level), target=params.get("target"))]
 
-    if level == CHARACTER:
+    if level == CHARACTER or (level == HEAD and params.get("engine") == "local"):
         # Niveau 4 : uniquement sur le Space « niveau 4 » (la case GPU est obligatoire, vérifiée à la création).
         stats, engine = run_character(job, Path(video["source"]), opts, mappings, out, progress), "zerogpu"
     elif params.get("use_gpu"):
@@ -344,20 +369,39 @@ def remember_speed(level: str, engine: str, stats: RenderStats, faces: int) -> N
     db.set_meta(f"spf:{level}:{engine}", str(stats.sec_per_computed / factor))
 
 
+def follow_profile() -> None:
+    """Profil de matériel changé dans l'appli depuis le dernier rendu : config relue, modèles rechargés au bon endroit."""
+    if active_profile() != load_config().get("active_profile"):
+        load_config.cache_clear()
+        reset_sessions()
+        print(f"Profil de matériel : {load_config().get('active_profile')}", flush=True)
+
+
 def main() -> None:
     db.init()
+    print(f"Profil de matériel : {load_config().get('active_profile') or '(aucun)'}", flush=True)
     for j in db.all_rows("jobs", 500):
         if j["status"] in ("running", "cancelling", "pausing") and j["params"].get("review_step"):
             # Recalcul des corrections ou assemblage interrompu : les corrections restent marquées, à relancer.
             back_to_review(j["id"], j["params"], error="Interrompu (worker ou PC redémarré) : relance le recalcul "
                            "ou l'assemblage.")
         elif j["status"] in ("running", "cancelling", "pausing"):
-            if j["params"].get("use_gpu") or j["status"] == "cancelling":
+            if j["params"].get("engine") == "local" and j["status"] == "running":
+                # Niveau 4 sur ce PC (rendus de nuit) : remis dans la file, il reprend au dernier bloc de 77 images fini.
+                db.update("jobs", j["id"], status="queued")
+            elif j["params"].get("use_gpu") or j["status"] == "cancelling":
                 db.update("jobs", j["id"], status="error", error="Interrompu (worker redémarré).", finished_at=time.time())
             else:  # rendu local : le point de reprise permet de continuer où il s'était arrêté
                 db.update("jobs", j["id"], status="paused", error="Interrompu (worker ou PC redémarré) : clique sur Reprendre. "
                           "Le calcul repart du dernier point enregistré (au plus ~2 min perdues).")
     print("Worker prêt, en attente de jobs…", flush=True)
+
+    def beat() -> None:   # signe de vie même pendant les étapes longues et muettes (démarrage de ComfyUI, modèles)
+        while True:
+            db.set_meta("worker_heartbeat", str(time.time()))
+            time.sleep(3)
+
+    threading.Thread(target=beat, daemon=True).start()
     while True:
         db.set_meta("worker_heartbeat", str(time.time()))
         job = db.claim_next_job()
@@ -365,6 +409,7 @@ def main() -> None:
             time.sleep(1)
             continue
         print(f"→ job {job['id']} ({job['params']['start']:.1f}–{job['params']['end']:.1f} s)", flush=True)
+        follow_profile()
         try:
             run_job(job)
             print(f"✓ job {job['id']}", flush=True)

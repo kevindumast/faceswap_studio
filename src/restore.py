@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import threading
 from functools import lru_cache
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -21,12 +22,21 @@ _lock = threading.Lock()
 _NP_DTYPES = {"tensor(float)": np.float32, "tensor(double)": np.float64, "tensor(float16)": np.float16}
 
 
+def restore_path(cfg=None) -> Path:
+    """Modèle de netteté du profil actif : CodeFormer (d'origine) ou GPEN 512 (face_engine.restorer)."""
+    from . import face_engine
+
+    cfg = cfg or load_config()
+    name = face_engine.settings(cfg)["restorer"]
+    return cfg.path("models") / cfg.models.restore if name == "codeformer" else face_engine.model_file(name)
+
+
 @lru_cache(maxsize=1)
 def _session():
     import onnxruntime as ort
 
     cfg = load_config()
-    path = cfg.path("models") / cfg.models.restore
+    path = restore_path(cfg)
     if not path.is_file():
         raise ModelsMissing("Modèle de netteté absent : python scripts/download_models.py --level restore")
     on_gpu = cfg.get("render", {}).get("restore_device", "cpu") == "gpu"

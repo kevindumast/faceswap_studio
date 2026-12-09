@@ -70,7 +70,8 @@ class JobIn(BaseModel):
     target: Target | None = None  # ancien format : un seul visage, toutes les photos
     level: Literal["face", "face_tone", "head", "character"] = "face"
     use_gpu: bool = False         # jamais implicite : CPU sauf case cochée par l'utilisateur
-    resolution: Literal["360p", "480p"] = "360p"  # niveau 4 uniquement
+    resolution: Literal["360p", "480p", "720p"] = "360p"  # niveau 4 uniquement (720p : moteur local seulement)
+    engine: Literal["space", "local"] = "space"  # niveau 4 : Space ZeroGPU, ou Wan sur ce PC (profil « Pleine puissance »)
     steps: int | None = Field(default=None, ge=2, le=20)  # niveau 4 : étapes de génération (4 = modèle distillé)
     relight: bool = False         # niveau 4 : la personne prend la lumière du décor (sinon : les couleurs de sa photo)
     face_pass: bool = True        # niveau 4 : visage refait net sur ce PC après la génération
@@ -80,8 +81,17 @@ class JobIn(BaseModel):
     consent: bool = False
 
 
-def check_level(level: str, use_gpu: bool, active_mappings: int, length: float = 0.0, restore: bool = False) -> None:
+def check_level(level: str, use_gpu: bool, active_mappings: int, length: float = 0.0, restore: bool = False,
+                engine: str = "space", resolution: str = "480p") -> None:
     """Refuse ce qui ne peut pas tourner, sans jamais basculer d'un moteur à l'autre à la place de l'utilisateur."""
+    if level == CHARACTER and engine == "local":
+        check_character_local(active_mappings, length, resolution)
+        return
+    if level == HEAD and engine == "local":   # niveau 3 « tête par Wan » : même moteur local que le niveau 4
+        check_character_local(active_mappings, length, "720p")
+        return
+    if level == CHARACTER and resolution == "720p":
+        raise HTTPException(422, "Le 720p n'existe qu'avec le moteur local du niveau 4 (profil « Pleine puissance »).")
     if restore and level not in (FACE, FACE_TONE):
         raise HTTPException(422, "L'option « netteté » ne s'applique qu'aux niveaux 1 et 2.")
     if restore and use_gpu:
@@ -108,6 +118,49 @@ def check_level(level: str, use_gpu: bool, active_mappings: int, length: float =
         raise HTTPException(422, "Les modèles de ce niveau ne sont pas installés (bouton « Installer » à l'étape Visages).")
 
 
+def check_character_local(active_mappings: int, length: float, resolution: str) -> None:
+    """Niveau 4 sur ce PC (Wan dans ComfyUI) : pas de quota, mais long (≈ 15 min par seconde en 720p)."""
+    from src import character_local
+
+    if not character_local.available():
+        raise HTTPException(422, "Le moteur local du niveau 4 n'est pas disponible : choisis le profil « Pleine puissance » "
+                                 "(pastille du moteur) sur le PC où Wan est installé.")
+    if resolution not in character_local.RESOLUTIONS:
+        raise HTTPException(422, "Sur ce PC, le niveau 4 se fait en 480p ou 720p.")
+    ccfg = load_config().get("levels", {}).get(CHARACTER, {})
+    max_s = float((ccfg.get("local") or {}).get("max_s", 30))
+    if length > max_s + 0.01:
+        raise HTTPException(422, f"Le niveau 4 sur ce PC est limité à {max_s:g} s d'extrait : raccourcis le passage.")
+    max_people = int(ccfg.get("max_people", 2))
+    if not 1 <= active_mappings <= max_people:
+        raise HTTPException(422, f"Le niveau 4 remplace 1 à {max_people} personnes par rendu (un passage chacune).")
+
+
+_GENERATE_SEEN: dict[str, tuple[float, int]] = {}   # rendu sur ce PC : (heure, étapes faites) au début de la génération
+
+
+def local_eta(job: dict, elapsed: float) -> float:
+    """Temps restant d'un rendu Wan sur ce PC. Pendant la génération : au rythme mesuré depuis son début (c'est elle qui
+    fixe la durée) ; avant : d'après les durées des rendus précédents (secondes de calcul par seconde de vidéo)."""
+    from src import character_local
+
+    params = job["params"]
+    head = params.get("level") == HEAD
+    key = "head" if head else params.get("resolution", "480p")
+    steps = int(params.get("steps") or (6 if head else 4))
+    s_per_s = float(db.get_meta(f"character_local_s_per_s:{key}") or character_local.DEFAULT_S_PER_S.get(key, 900))
+    length = max(0.0, float(params["end"]) - float(params["start"]))
+    planned = length * s_per_s * steps / 4 + 60
+    stage, done, total = (job["stage"] or "").split("@")[0], job["done"] or 0, job["total"] or 0
+    if stage != "generate" or not total:
+        return max(60.0, planned - elapsed)
+    t0, d0 = _GENERATE_SEEN.setdefault(job["id"], (time.time(), done))
+    if done > d0:
+        rate = (time.time() - t0) / (done - d0)
+        return rate * max(total - done, 0) + 60
+    return max(60.0, planned - elapsed)
+
+
 def public(job: dict) -> dict:
     base = f"/api/jobs/{job['id']}"
     done = job["status"] == "done"
@@ -119,6 +172,8 @@ def public(job: dict) -> dict:
     if job["status"] == "running" and job["stage"] in ("swap", "fix") and job["done"] and elapsed:
         rate = elapsed / job["done"]
         eta = rate * max(job["total"] - job["done"], 0) + 5
+    elif job["status"] == "running" and job["params"].get("engine") == "local" and elapsed:
+        eta = local_eta(job, elapsed)
     params.setdefault("mappings", [])
     params.setdefault("level", FACE)
     params.setdefault("use_gpu", False)
@@ -198,7 +253,7 @@ def create_job(body: JobIn) -> dict:
     unknown = {m.person for m in body.mappings} - known
     if unknown:
         raise HTTPException(422, f"Personne(s) inconnue(s) : {', '.join(sorted(unknown))}.")
-    check_level(body.level, body.use_gpu, len(body.mappings), length, body.restore)
+    check_level(body.level, body.use_gpu, len(body.mappings), length, body.restore, body.engine, body.resolution)
 
     freeze(body.face_set_id)   # les personnes de ce rendu ne changeront plus (voir routes_faces)
     job_id = db.new_id()
@@ -275,6 +330,78 @@ def _file(job_id: str, name: str, media_type: str, download_name: str | None = N
     headers = {"Cache-Control": "no-store"} if name == "preview.jpg" else None
     return FileResponse(path, media_type=media_type, filename=download_name, headers=headers,
                         content_disposition_type="attachment" if download_name else "inline")
+
+
+_COMFY_STEP = re.compile(r"(\d+)/(\d+) \[([\d:]+)<([\d:?]+),\s*([\d.]+)(s/it|it/s)")
+
+
+def _comfy_tail() -> tuple[str, float]:
+    """Fin du journal de ComfyUI (barre de progression de l'échantillonnage) et heure de sa dernière écriture."""
+    path = db.data_dir() / "comfyui.log"
+    if not path.is_file():
+        return "", 0.0
+    with path.open("rb") as f:
+        f.seek(max(0, path.stat().st_size - 6000))
+        text = f.read().decode("utf-8", "replace").replace("\r", "\n")
+    return text, path.stat().st_mtime
+
+
+@router.get("/{job_id}/wan")
+def wan_progress(job_id: str) -> dict:
+    """Cockpit d'un rendu Wan sur ce PC : blocs faits (et leur durée), bloc en cours, étape d'échantillonnage, phase."""
+    job = get_or_404("jobs", job_id, "Rendu")
+    params = job["params"]
+    if params.get("engine") != "local":
+        raise HTTPException(404, "Pas un rendu Wan sur ce PC")
+    head = params.get("level") == HEAD
+    steps = int(params.get("steps") or (6 if head else 4))
+    total_blocks = max(1, int(job["total"] or 0) // steps) if (job["stage"] or "").startswith("generate") else None
+    work = next(iter(sorted(db.folder("jobs", job_id).glob("wan_generated_*"))), None)
+    blocks: list[dict] = []
+    gen_start = None
+    if work is not None:
+        prep = work / "prep.json"
+        gen_start = prep.stat().st_mtime if prep.is_file() else None
+        files = sorted(work.glob("block_*.mp4"), key=lambda p: int(p.stem.split("_")[1]))
+        prev = gen_start
+        for f in files:
+            t = f.stat().st_mtime
+            # Un bloc refait après coup (ou repris) peut être plus récent que le suivant : pas de durée dans ce cas.
+            dur = t - prev if prev and t > prev and t - prev < 4 * 3600 else None
+            blocks.append({"index": int(f.stem.split("_")[1]), "done_at": t, "seconds": round(dur, 1) if dur else None})
+            prev = t
+    text, log_t = _comfy_tail()
+    phase, step = "attente", None
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    for ln in reversed(lines):
+        m = _COMFY_STEP.search(ln)
+        if m:
+            done, n, el, rem, rate, unit = m.groups()
+            s_it = float(rate) if unit == "s/it" else (1 / float(rate) if float(rate) else None)
+            step = {"done": int(done), "total": int(n), "elapsed": el, "remaining": rem, "s_per_it": s_it}
+            phase = "échantillonnage" if int(done) < int(n) else "décodage et écriture"
+            break
+        if "got prompt" in ln or "loaded" in ln or "Requested to load" in ln:
+            phase = "chargement du modèle"
+            break
+        if "ERROR" in ln:
+            phase = "erreur, relance automatique"
+            break
+        if "Prompt executed" in ln:
+            phase = "préparation du bloc suivant"
+            break
+    # Durée typique d'un bloc : médiane des derniers (un bloc refait après une reprise compte aussi l'attente : écarté).
+    durations = sorted(b["seconds"] for b in blocks[-6:] if b["seconds"])
+    if durations:
+        med = durations[len(durations) // 2]
+        for b in blocks:
+            if b["seconds"] and b["seconds"] > 2.5 * med:
+                b["seconds"] = None
+        durations = [d for d in durations if d <= 2.5 * med]
+    return {"blocks_total": total_blocks, "blocks": blocks, "steps": steps, "phase": phase, "step": step,
+            "log_age": round(time.time() - log_t, 1) if log_t else None,
+            "block_mean_s": durations[len(durations) // 2] if durations else None,
+            "generation_started": gen_start}
 
 
 @router.get("/{job_id}/preview.jpg")

@@ -58,6 +58,8 @@ export function EngineSettings({ open, onClose, status }: { open: boolean; onClo
     },
   });
   const clear = useMutation({ mutationFn: api.clearZeroGPU, onSuccess: refresh });
+  const profiles = settings.data?.profiles;
+  const saveProfile = useMutation({ mutationFn: api.saveProfile, onSuccess: refresh });
   const test = useMutation({ mutationFn: () => api.testZeroGPU(), onSettled: () => qc.invalidateQueries({ queryKey: ["settings"] }) });
   const testCharacter = useMutation({ mutationFn: () => api.testZeroGPU("character"), onSettled: () => qc.invalidateQueries({ queryKey: ["settings"] }) });
 
@@ -106,6 +108,38 @@ export function EngineSettings({ open, onClose, status }: { open: boolean; onClo
                   <Notice tone="warn" className="mt-3">
                     {engine.error}
                   </Notice>
+                )}
+                {profiles && profiles.items.length > 1 && (
+                  <fieldset className="mt-4 space-y-2">
+                    <legend className="mb-2 text-[12px] font-medium tracking-wide text-faint uppercase">Profil de ce PC</legend>
+                    {profiles.items.map((p) => {
+                      const active = (saveProfile.isPending ? saveProfile.variables : profiles.active) === p.id;
+                      return (
+                        <label
+                          key={p.id}
+                          className={cx(
+                            "flex cursor-pointer gap-3 rounded-lg p-3 ring-1 transition-colors",
+                            active ? "bg-accent-soft ring-accent" : "bg-bg ring-line hover:ring-muted",
+                          )}
+                        >
+                          <input
+                            type="radio"
+                            name="engine-profile"
+                            className="mt-1 accent-[var(--color-accent)]"
+                            checked={active}
+                            disabled={saveProfile.isPending}
+                            onChange={() => saveProfile.mutate(p.id)}
+                          />
+                          <span>
+                            <span className="block text-[13px] font-medium">{p.label}</span>
+                            {p.description && <span className="block text-[12px] text-muted">{p.description}</span>}
+                          </span>
+                        </label>
+                      );
+                    })}
+                    <p className="text-[12px] text-faint">Enregistré sur ce PC seulement. Pris en compte au prochain rendu.</p>
+                    {saveProfile.error && <Notice tone="danger">{saveProfile.error.message}</Notice>}
+                  </fieldset>
                 )}
               </section>
 

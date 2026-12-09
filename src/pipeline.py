@@ -19,7 +19,7 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from . import media
+from . import face_engine, media
 from .config import load_config
 from .faces import detect, detect_boxes, detect_in_region, embed, iou
 from .identity import source_from_dir
@@ -74,6 +74,23 @@ class Checkpoint:
             (self.path.parent / name).unlink(missing_ok=True)
         self.path.unlink(missing_ok=True)
         _drop_partials(self.path.parent)
+
+
+def _write_preview(preview: Path, image: np.ndarray) -> None:
+    """Aperçu du rendu en cours. Sous Windows, le remplacement échoue (accès refusé) tant que le navigateur ou
+    l'antivirus lit l'ancien aperçu : quelques essais rapprochés, puis on saute cet aperçu (le suivant le remplacera).
+    Un aperçu manqué ne doit jamais faire échouer le rendu."""
+    tmp = preview.with_suffix(".tmp.jpg")
+    try:
+        cv2.imwrite(str(tmp), image, [cv2.IMWRITE_JPEG_QUALITY, 88])
+        for attempt in range(5):
+            try:
+                tmp.replace(preview)
+                return
+            except PermissionError:
+                time.sleep(0.05 * (attempt + 1))
+    except OSError:
+        pass
 
 
 def partial_preview(work_dir: Path) -> Path | None:
@@ -282,6 +299,9 @@ def _compute(frame: np.ndarray, active: list, threshold: float, smoothing: float
             embed(frame, f)
 
     # Chaque suivi choisit son visage ; un visage pris n'est plus disponible pour les suivants.
+    def refine(f):   # repères 68 points (profil « max ») avant le lissage ; sans effet sinon
+        face_engine.refine_kps(frame, f)
+
     claimed, picks = [], []
     for entry in active:
         tracker = entry[1]
@@ -292,7 +312,7 @@ def _compute(frame: np.ndarray, active: list, threshold: float, smoothing: float
             # Pas de cible choisie : identité du plus grand visage de la première frame utile.
             embed_once(free[0])
             tracker = entry[1] = TargetTracker(free[0].normed_embedding, threshold, smoothing)
-        face = tracker.update(free, embed_once)
+        face = tracker.update(free, embed_once, refine)
         if face is not None:
             claimed.append(face)
             picks.append((face, entry))
@@ -326,6 +346,7 @@ def reset_sessions() -> None:
 
     for factory in (faces.analyzer, swap.swapper, parsing._session, head._session, restore._session):
         factory.cache_clear()
+    face_engine.reset()
 
 
 def swap_segment(clip: Path, mappings: list[FaceMapping], level: str, out: Path, *, stabilize: bool = True,
@@ -449,9 +470,7 @@ def swap_segment(clip: Path, mappings: list[FaceMapping], level: str, out: Path,
                 if preview is not None and (i == 1 or i % every == 0):
                     k = min(1.0, 720 / min(frame.shape[:2]))   # petit côté ≤ 720 : net aussi pour une vidéo verticale
                     small = frame if k == 1 else cv2.resize(frame, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
-                    tmp = preview.with_suffix(".tmp.jpg")
-                    cv2.imwrite(str(tmp), small, [cv2.IMWRITE_JPEG_QUALITY, 88])
-                    tmp.replace(preview)
+                    _write_preview(preview, small)
             if _tick(report, i, total):
                 paused = True
                 break
