@@ -411,7 +411,14 @@ def generate(n: int, work: Path, w, h, steps, seed, kind: str) -> list[np.ndarra
             continue
         cont = None
         if generated:
-            write_rgb(inp / f"cont_{b}.mp4", generated[-OVERLAP:], crf=10)
+            # Raccord avec le bloc précédent : ses dernières images, mais hors de la zone refaite on remet l'image
+            # d'origine. Sinon les petits défauts du décor généré (points de couleur) sont repris et amplifiés à chaque
+            # bloc, jusqu'à couvrir le fond au bout d'une dizaine de blocs.
+            first = len(generated) - OVERLAP
+            bgs = read_rgb_range(work / "src_bg.mp4", first, OVERLAP)
+            ms = read_rgb_range(work / "src_mask.mp4", first, OVERLAP)
+            cont_frames = [np.where(m > 127, g, bg) for g, bg, m in zip(generated[-OVERLAP:], bgs, ms)]
+            write_rgb(inp / f"cont_{b}.mp4", cont_frames, crf=10)
             cont = f"cont_{b}.mp4"
         started = time.time()
 
