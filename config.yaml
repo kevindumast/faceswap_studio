@@ -51,6 +51,11 @@ det_size: 640          # taille d'entrée du détecteur pendant le rendu (320 = 
 det_thresh: 0.3        # confiance minimale d'un visage pendant le rendu (l'identité filtre les faux positifs) ;
                        # comme scan.det_thresh : un visage trouvé à l'étape Visages doit pouvoir être suivi au rendu
 
+# File d'attente des rendus (worker). parallel : plusieurs voies en même temps, une seule sur la carte graphique de
+# ce PC (niveaux 1-3, Wan), les rendus ZeroGPU et les assemblages à côté. false : un rendu à la fois, comme avant.
+queue:
+  parallel: true
+
 # Recherche des personnes d'un passage (étape Visages) : plusieurs images, détection plus tolérante.
 scan:
   samples: 12          # images analysées, réparties sur tout le passage
