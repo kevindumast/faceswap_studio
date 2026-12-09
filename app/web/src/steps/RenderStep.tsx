@@ -886,7 +886,9 @@ function Running({ job, video, worker }: { job: Job; video: Video; worker: boole
   const onPc = job.params.engine === "local";
   // Aperçu en direct seulement pour un rendu sur ce PC (le Space ne renvoie que le résultat final).
   const reviewStep = job.params.review_step;
-  const hasPreview = !remote && !reviewStep && (stageKey === "swap" || stageKey === "assemble");
+  const hasPreview = onPc
+    ? stageKey === "generate" && job.done >= (job.params.steps ?? 6)   // un bloc fini : sa dernière image
+    : !remote && !reviewStep && (stageKey === "swap" || stageKey === "assemble");
   const inStage = useStageClock(job.stage);
   const info = video.info!;
 

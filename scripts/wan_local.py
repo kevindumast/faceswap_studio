@@ -91,6 +91,18 @@ def read_rgb(path: Path) -> list[np.ndarray]:
         out.append(f[..., ::-1].copy())
 
 
+def read_rgb_range(path: Path, start: int, count: int) -> list[np.ndarray]:
+    """Images [start, start + count) d'une vidéo, sans décoder le reste en mémoire."""
+    cap, out = cv2.VideoCapture(str(path)), []
+    cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+    while len(out) < count:
+        ok, f = cap.read()
+        if not ok:
+            break
+        out.append(f[..., ::-1].copy())
+    return out
+
+
 def targeted_pose(frames, anchor: int, face_box):
     """Squelettes de LA personne choisie (même logique que le Space)."""
     pose2d = Pose2d(checkpoint=str(CKPT / "pose2d/vitpose_h_wholebody.onnx"),
@@ -137,8 +149,11 @@ def _post(path: str, data: dict):
         return json.loads(r.read())
 
 
-def block_graph(folder: str, w: int, h: int, steps: int, seed: int, offset: int, cont: str | None, prefix: str) -> dict:
+def block_graph(folder: str, w: int, h: int, steps: int, seed: int, offset: int, cont: str | None, prefix: str,
+                b: int = 0) -> dict:
     def video(file):
+        if file.startswith("src_"):   # vidéos d'entrée découpées par bloc (voir generate)
+            file = file.replace(".mp4", f"_b{b}.mp4")
         return {"class_type": "LoadVideo", "inputs": {"file": f"{folder}/{file}"}}
 
     def frames(node):
@@ -382,7 +397,8 @@ def generate(n: int, work: Path, w, h, steps, seed, kind: str) -> list[np.ndarra
     folder = f"faceswap_{work.name}"
     inp = ROOT / "ComfyUI" / "input" / folder
     shutil.rmtree(inp, ignore_errors=True)
-    shutil.copytree(work, inp)
+    inp.mkdir(parents=True)
+    shutil.copy(work / "src_ref.png", inp / "src_ref.png")
     step_s = STEP_S[kind]
     blocks = 1 + max(0, math.ceil((n - BLOCK) / (BLOCK - OVERLAP)))
     total = blocks * steps
@@ -403,12 +419,19 @@ def generate(n: int, work: Path, w, h, steps, seed, kind: str) -> list[np.ndarra
             done = int((time.time() - started) / step_s)
             stage("generate", min(total - 1, b * steps + min(steps - 1, done)), total)
 
+        # ComfyUI charge les vidéos d'entrée en entier, en mémoire, avant de n'en garder que le bloc : sur 30 s, cela
+        # épuisait la mémoire. Chaque bloc reçoit donc seulement ses images (le décalage dans la vidéo devient 0).
+        start = max(0, len(generated) - (OVERLAP if cont else 0))
+        for name in ("src_face", "src_pose", "src_bg", "src_mask"):
+            write_rgb(inp / f"{name}_b{b}.mp4", read_rgb_range(work / f"{name}.mp4", start, BLOCK), crf=10)
         stage("generate", b * steps, total)
-        path = run_block(block_graph(folder, w, h, steps, seed, len(generated), cont, f"faceswap/{work.name}_b{b}"), on_step,
+        path = run_block(block_graph(folder, w, h, steps, seed, OVERLAP if cont else 0, cont, f"faceswap/{work.name}_b{b}", b),
+                         on_step,
                          timeout=steps * step_s * 3 + 900)
         shutil.move(str(path), done_block)
         new = read_rgb(done_block)
         generated += new[OVERLAP:] if cont else new
+        cv2.imwrite(str(work.parent / "preview.jpg"), generated[-1][..., ::-1])   # aperçu : dernière image générée
     stage("generate", total, total)
     shutil.rmtree(inp, ignore_errors=True)
     return generated[:n]
