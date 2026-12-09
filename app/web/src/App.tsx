@@ -1,12 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
-import { BookUser, Clapperboard, Loader2, PanelLeft, X } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { BookUser, Clapperboard, Keyboard, Loader2, PanelLeft, X } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { api, type Job, type Level, type Mapping, type ProjectState, type Status, type Video } from "./lib/api";
 import { EMPTY_STATE, useProjects } from "./lib/projects";
 import { Stepper } from "./components/Stepper";
 import { QueueDrawer, QueuePill } from "./components/QueueDrawer";
 import { ProjectRail } from "./components/ProjectRail";
+import { RenderWatcher } from "./components/RenderWatcher";
+import { ShortcutsHelp, useShortcuts } from "./components/Shortcuts";
 import { LibraryDrawer } from "./components/LibraryDrawer";
 import { EngineSettings } from "./components/EngineSettings";
 import { chrono, useElapsed, useSpaceState } from "./components/SpaceStatus";
@@ -36,6 +38,7 @@ export default function App() {
   }, [montageOpen]);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [engineOpen, setEngineOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   useEffect(() => {
     const open = () => setEngineOpen(true);
     window.addEventListener("open-engine-settings", open);
@@ -104,6 +107,29 @@ export default function App() {
 
   const reachable = (i: number) => i === 0 || (!!ready && (i < 3 || (!!s.faceSetId && s.consent && s.mappings.some((m) => m.person))));
   const step = reachable(s.step) ? s.step : 0;
+  const overlay = queueOpen || railOpen || montageOpen || libraryOpen || engineOpen || helpOpen;
+  const shortcuts = useMemo(
+    () => ({
+      queue: () => setQueueOpen(true),
+      newProject: () => void pr.create(),
+      nextVideo: () => pr.activeId && void pr.duplicate(pr.activeId, "new_video"),
+      people: () => setLibraryOpen(true),
+      montage: () => setMontageOpen(true),
+      prevProject: () => cycle(-1),
+      nextProject: () => cycle(1),
+      step: (i: number) => reachable(i) && patch({ step: i }),
+      help: () => setHelpOpen(true),
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [pr.projects, pr.activeId, ready, s.faceSetId, s.consent, s.mappings],
+  );
+  function cycle(dir: number) {
+    const list = pr.projects;
+    const i = list.findIndex((p) => p.id === pr.activeId);
+    if (list.length > 1) pr.open(list[(i + dir + list.length) % list.length].id);
+  }
+  useShortcuts(shortcuts, !overlay && !!pr.activeId);
+
   const rail = (
     <ProjectRail
       projects={pr.projects}
@@ -156,6 +182,9 @@ export default function App() {
           </Button>
           <Button variant="ghost" size="sm" onClick={() => setLibraryOpen(true)} icon={<BookUser className="size-4" />} aria-label="Personnes">
             <span className="hidden 2xl:inline">Personnes</span>
+          </Button>
+          <Button variant="ghost" size="sm" className="hidden w-8 px-0 md:inline-flex" onClick={() => setHelpOpen(true)} aria-label="Raccourcis clavier" title="Raccourcis clavier (?)">
+            <Keyboard className="size-4" />
           </Button>
         </div>
       </header>
@@ -257,6 +286,8 @@ export default function App() {
         )}
       </AnimatePresence>
       <QueueDrawer open={queueOpen} onClose={() => setQueueOpen(false)} onOpenJob={openJob} />
+      <RenderWatcher onOpenJob={openJob} />
+      <ShortcutsHelp open={helpOpen} onClose={() => setHelpOpen(false)} />
       {montageLoaded && (
         <Suspense fallback={null}>
           <MontageStudio open={montageOpen} onClose={() => setMontageOpen(false)} />

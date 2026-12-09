@@ -42,7 +42,7 @@ const ACTIVE = ["running", "cancelling", "pausing"];
 
 /** File d'attente commune à tous les projets : suivi en direct, ordre, pause, annulation ; et l'historique. */
 export function useQueue(enabled = true) {
-  return useQuery({ queryKey: ["queue"], queryFn: api.queue, refetchInterval: enabled ? 2000 : 8000 });
+  return useQuery({ queryKey: ["queue"], queryFn: api.queue, refetchInterval: enabled ? 2000 : 4000 });
 }
 
 type Props = { open: boolean; onClose: () => void; onOpenJob: (j: Job) => void };

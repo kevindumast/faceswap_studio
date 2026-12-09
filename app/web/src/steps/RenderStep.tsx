@@ -12,6 +12,7 @@ import { Compare } from "../components/Compare";
 import { openEngineSettings } from "../components/EngineSettings";
 import { chrono } from "../components/SpaceStatus";
 import { ReferenceThumb } from "../components/PersonReference";
+import { askNotifications } from "../components/RenderWatcher";
 import { jobProgress as overall, parseStage, type StageKey } from "../lib/stages";
 import type { Selection } from "../components/trimmer/Trimmer";
 import { PersonBadge } from "./FacesStep";
@@ -277,6 +278,7 @@ function Setup(p: Props) {
         consent: p.consent,
       }),
     onSuccess: (j, then) => {
+      askNotifications();   // prévenu par le système quand le rendu se termine, même onglet caché
       qc.setQueryData(["job", j.id], j);
       qc.invalidateQueries({ queryKey: ["jobs"] });
       qc.invalidateQueries({ queryKey: ["queue"] });
