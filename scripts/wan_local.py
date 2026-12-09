@@ -181,9 +181,12 @@ def block_graph(folder: str, w: int, h: int, steps: int, seed: int, offset: int,
     return g
 
 
-def run_block(graph: dict, on_step) -> Path:
+def run_block(graph: dict, on_step, timeout: float) -> Path:
+    """Un bloc dans ComfyUI. `timeout` : au-delà, ComfyUI est considéré comme bloqué (son thread de calcul peut mourir
+    d'un manque de mémoire en laissant le bloc « en cours » pour toujours) ; la relance redémarre ComfyUI."""
     pid = _post("/prompt", {"prompt": graph})["prompt_id"]
     idle = 0
+    deadline = time.time() + timeout
     while True:
         time.sleep(2)
         hist = _get(f"/history/{pid}").get(pid)
@@ -204,7 +207,7 @@ def run_block(graph: dict, on_step) -> Path:
         running = queue.get("queue_running", []) or queue.get("queue_pending", [])
         # Thread de calcul de ComfyUI mort (mémoire épuisée) : plus rien en cours, et pas de résultat → on abandonne.
         idle = 0 if running else idle + 1
-        if idle > 30:
+        if idle > 30 or time.time() > deadline:
             raise RuntimeError("ComfyUI ne calcule plus (mémoire épuisée ?)")
         on_step(bool(running))
 
@@ -401,7 +404,8 @@ def generate(n: int, work: Path, w, h, steps, seed, kind: str) -> list[np.ndarra
             stage("generate", min(total - 1, b * steps + min(steps - 1, done)), total)
 
         stage("generate", b * steps, total)
-        path = run_block(block_graph(folder, w, h, steps, seed, len(generated), cont, f"faceswap/{work.name}_b{b}"), on_step)
+        path = run_block(block_graph(folder, w, h, steps, seed, len(generated), cont, f"faceswap/{work.name}_b{b}"), on_step,
+                         timeout=steps * step_s * 3 + 900)
         shutil.move(str(path), done_block)
         new = read_rgb(done_block)
         generated += new[OVERLAP:] if cont else new

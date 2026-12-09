@@ -60,6 +60,7 @@ class SwapState:
 
     def __init__(self):
         self.shift: np.ndarray | None = None
+        self.prev_fake: np.ndarray | None = None   # visage généré de l'image précédente (espace aligné), anti-scintillement
 
 
 def color_shift(fake: np.ndarray, original: np.ndarray, max_shift: np.ndarray = MAX_SHIFT) -> np.ndarray | None:
@@ -115,6 +116,24 @@ def color_transfer_params(fake: np.ndarray, original: np.ndarray) -> np.ndarray 
         return None
     gain = np.clip(lab_o.std(0) / np.maximum(lab_f.std(0), 1.0), 0.5, 2.0)
     return np.stack([lab_f.mean(0), lab_o.mean(0), gain])
+
+
+def temporal_blend(fake: np.ndarray, state: SwapState, strength: float, sigma: float) -> np.ndarray:
+    """Anti-scintillement : le visage est généré image par image, sans mémoire ; sa texture (barbe, reflets, détails
+    inventés par la netteté) et sa luminosité changent un peu d'une image à l'autre, ce qui « saute » à l'œil.
+    Dans l'espace aligné (le visage y reste en place), chaque pixel est mélangé avec l'image précédente, d'autant
+    moins qu'il a changé : les petites variations sont lissées, un vrai mouvement (bouche, clignement) passe tel quel."""
+    prev = state.prev_fake
+    if prev is None or prev.shape != fake.shape:
+        state.prev_fake = fake
+        return fake
+    cur = fake.astype(np.float32)
+    old = prev.astype(np.float32)
+    d = cv2.GaussianBlur(np.abs(cur - old).mean(axis=2), (0, 0), 1.5)
+    w = (strength * np.exp(-(d / sigma) ** 2))[..., None]
+    out = (cur * (1 - w) + old * w).clip(0, 255).astype(np.uint8)
+    state.prev_fake = out
+    return out
 
 
 def _transfer_lab(img: np.ndarray, params: np.ndarray, weight: np.ndarray) -> np.ndarray:
@@ -217,6 +236,9 @@ def swap_face(frame: np.ndarray, target_face, source_face, state: SwapState | No
             state.shift = params
         if params is not None:
             fake = _transfer_lab(fake, params, strength * face_zone(n))
+    temporal = float(rcfg.get("swap_temporal", 0.0))
+    if temporal > 0 and state is not None:
+        fake = temporal_blend(fake, state, temporal, float(rcfg.get("swap_temporal_sigma", 18.0)))
     mask = paste_mask(float(rcfg.get("swap_mask_erode", 0.1)), float(rcfg.get("swap_mask_blur", 0.02)), fake.shape[0])
     occlusion = occlusion_mask(frame, base_M, fake.shape[0]) if rcfg.get("occlusion_mask", True) else None
     if occlusion is not None:
