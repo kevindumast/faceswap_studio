@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import db
+from src import sysmetrics
 from app.worker.zerogpu_client import account_pro, quota_status
 from src import media
 from src.config import ROOT, load_config
@@ -31,6 +32,7 @@ async def lifespan(_: FastAPI):
         if db.get_meta(f"download:{group}"):
             db.set_meta(f"download:{group}", "")
     routes_montages.resume_interrupted()
+    sysmetrics.start()   # cockpit de suivi : processeur, carte graphique, mémoire, échantillonnés chaque seconde
     # Aucun nettoyage automatique : vidéos, rendus et visages restent jusqu'à ce que l'utilisateur les supprime.
     yield
 
@@ -43,6 +45,11 @@ app.include_router(routes_montages.router)
 app.include_router(routes_models.router)
 app.include_router(routes_people.router)
 app.include_router(routes_settings.router)
+
+
+@app.get("/api/system/metrics")
+def system_metrics(since: float = 0.0) -> dict:
+    return sysmetrics.snapshot(since)
 
 
 

@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { ApiError, api, type Job, type JobParams, type Level, type Mapping, type CharacterEngine, type Resolution, type Status, type Video } from "../lib/api";
 import { levelInfo } from "../lib/levels";
 import { faceIndex, styleOf } from "../lib/people";
+import { Cockpit } from "../components/Cockpit";
 import { cappedFps, clockAt, duration, renderSpeed, seconds, timecode } from "../lib/time";
 import { Button, Card, Notice, ProgressBar, SectionTitle, SegmentedControl, Switch, cx } from "../components/ui";
 import { Compare } from "../components/Compare";
@@ -1027,6 +1028,7 @@ function Running({ job, video, worker }: { job: Job; video: Video; worker: boole
           </div>
         </Card>
       </div>
+      {!queued && (!remote || onPc) && <Cockpit job={job} />}
     </div>
   );
 }

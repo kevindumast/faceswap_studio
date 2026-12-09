@@ -401,6 +401,33 @@ function upload<T>(url: string, form: FormData, onProgress?: (frac: number) => v
   });
 }
 
+/** Cockpit d'un rendu Wan sur ce PC : blocs, étape d'échantillonnage, phase (voir routes_jobs.wan_progress). */
+export interface WanProgress {
+  blocks_total: number | null;
+  blocks: { index: number; done_at: number; seconds: number | null }[];
+  steps: number;
+  phase: string;
+  step: { done: number; total: number; elapsed: string; remaining: string; s_per_it: number | null } | null;
+  log_age: number | null;
+  block_mean_s: number | null;
+  generation_started: number | null;
+}
+
+/** Mesures de la machine, une par seconde (10 dernières minutes). Mémoires en Go. */
+export interface MetricPoint {
+  t: number;
+  cpu: number;
+  gpu: number;
+  gpu_mem: number;
+  ram: number;
+  commit: number;
+  commit_limit: number;
+}
+export interface SystemMetrics {
+  ram_total: number;
+  points: MetricPoint[];
+}
+
 export const api = {
   status: () => request<Status>("GET", "/api/status"),
   installModels: (group: string) => request<{ ready: boolean }>("POST", `/api/models/${group}/download`),
@@ -481,6 +508,8 @@ export const api = {
 
   jobs: () => request<Job[]>("GET", "/api/jobs"),
   job: (id: string) => request<Job>("GET", `/api/jobs/${id}`),
+  wanProgress: (id: string) => request<WanProgress>("GET", `/api/jobs/${id}/wan`),
+  systemMetrics: (since = 0) => request<SystemMetrics>("GET", `/api/system/metrics?since=${since}`),
   createJob: (body: JobParams & { video_id: string; face_set_id: string; consent: boolean }) =>
     request<Job>("POST", "/api/jobs", body),
   cancelJob: (id: string) => request<Job>("POST", `/api/jobs/${id}/cancel`),

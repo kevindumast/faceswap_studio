@@ -332,6 +332,78 @@ def _file(job_id: str, name: str, media_type: str, download_name: str | None = N
                         content_disposition_type="attachment" if download_name else "inline")
 
 
+_COMFY_STEP = re.compile(r"(\d+)/(\d+) \[([\d:]+)<([\d:?]+),\s*([\d.]+)(s/it|it/s)")
+
+
+def _comfy_tail() -> tuple[str, float]:
+    """Fin du journal de ComfyUI (barre de progression de l'échantillonnage) et heure de sa dernière écriture."""
+    path = db.data_dir() / "comfyui.log"
+    if not path.is_file():
+        return "", 0.0
+    with path.open("rb") as f:
+        f.seek(max(0, path.stat().st_size - 6000))
+        text = f.read().decode("utf-8", "replace").replace("\r", "\n")
+    return text, path.stat().st_mtime
+
+
+@router.get("/{job_id}/wan")
+def wan_progress(job_id: str) -> dict:
+    """Cockpit d'un rendu Wan sur ce PC : blocs faits (et leur durée), bloc en cours, étape d'échantillonnage, phase."""
+    job = get_or_404("jobs", job_id, "Rendu")
+    params = job["params"]
+    if params.get("engine") != "local":
+        raise HTTPException(404, "Pas un rendu Wan sur ce PC")
+    head = params.get("level") == HEAD
+    steps = int(params.get("steps") or (6 if head else 4))
+    total_blocks = max(1, int(job["total"] or 0) // steps) if (job["stage"] or "").startswith("generate") else None
+    work = next(iter(sorted(db.folder("jobs", job_id).glob("wan_generated_*"))), None)
+    blocks: list[dict] = []
+    gen_start = None
+    if work is not None:
+        prep = work / "prep.json"
+        gen_start = prep.stat().st_mtime if prep.is_file() else None
+        files = sorted(work.glob("block_*.mp4"), key=lambda p: int(p.stem.split("_")[1]))
+        prev = gen_start
+        for f in files:
+            t = f.stat().st_mtime
+            # Un bloc refait après coup (ou repris) peut être plus récent que le suivant : pas de durée dans ce cas.
+            dur = t - prev if prev and t > prev and t - prev < 4 * 3600 else None
+            blocks.append({"index": int(f.stem.split("_")[1]), "done_at": t, "seconds": round(dur, 1) if dur else None})
+            prev = t
+    text, log_t = _comfy_tail()
+    phase, step = "attente", None
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    for ln in reversed(lines):
+        m = _COMFY_STEP.search(ln)
+        if m:
+            done, n, el, rem, rate, unit = m.groups()
+            s_it = float(rate) if unit == "s/it" else (1 / float(rate) if float(rate) else None)
+            step = {"done": int(done), "total": int(n), "elapsed": el, "remaining": rem, "s_per_it": s_it}
+            phase = "échantillonnage" if int(done) < int(n) else "décodage et écriture"
+            break
+        if "got prompt" in ln or "loaded" in ln or "Requested to load" in ln:
+            phase = "chargement du modèle"
+            break
+        if "ERROR" in ln:
+            phase = "erreur, relance automatique"
+            break
+        if "Prompt executed" in ln:
+            phase = "préparation du bloc suivant"
+            break
+    # Durée typique d'un bloc : médiane des derniers (un bloc refait après une reprise compte aussi l'attente : écarté).
+    durations = sorted(b["seconds"] for b in blocks[-6:] if b["seconds"])
+    if durations:
+        med = durations[len(durations) // 2]
+        for b in blocks:
+            if b["seconds"] and b["seconds"] > 2.5 * med:
+                b["seconds"] = None
+        durations = [d for d in durations if d <= 2.5 * med]
+    return {"blocks_total": total_blocks, "blocks": blocks, "steps": steps, "phase": phase, "step": step,
+            "log_age": round(time.time() - log_t, 1) if log_t else None,
+            "block_mean_s": durations[len(durations) // 2] if durations else None,
+            "generation_started": gen_start}
+
+
 @router.get("/{job_id}/preview.jpg")
 def preview(job_id: str) -> FileResponse:
     return _file(job_id, "preview.jpg", "image/jpeg")
