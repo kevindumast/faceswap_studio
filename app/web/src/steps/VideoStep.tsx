@@ -7,9 +7,9 @@ import { duration } from "../lib/time";
 import { Button, Card, Notice, ProgressBar, SectionTitle, SegmentedControl, cx } from "../components/ui";
 import { QualityBadge } from "../components/QualityBadge";
 
-type Props = { status?: Status; onReady: (v: Video) => void };
+type Props = { status?: Status; onReady: (v: Video) => void; keepPeople?: boolean };
 
-export function VideoStep({ status, onReady }: Props) {
+export function VideoStep({ status, onReady, keepPeople }: Props) {
   const [tab, setTab] = useState<"url" | "file">("url");
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [uploadFrac, setUploadFrac] = useState<number | null>(null);
@@ -48,6 +48,11 @@ export function VideoStep({ status, onReady }: Props) {
         title="D'où vient la vidéo ?"
         subtitle={`Colle un lien YouTube ou importe un fichier. Tu choisiras le passage de ${String(status?.segment.min_s ?? 0.5).replace(".", ",")} à ${status?.segment.max_s ?? 60} s juste après.`}
       />
+      {keepPeople && (
+        <Notice tone="info" className="-mt-2 mb-6">
+          Mêmes personnes et même niveau que le projet d'origine : choisis la vidéo, il ne restera qu'à placer les visages.
+        </Notice>
+      )}
 
       <AnimatePresence mode="wait">
         {busy ? (

@@ -56,9 +56,26 @@ CREATE TABLE IF NOT EXISTS montages (
     finished_at REAL
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    state TEXT NOT NULL,             -- JSON : étape, vidéo, passage, personnes, associations, niveau, rendu affiché
+    archived INTEGER DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 
-JSON_FIELDS = {"info", "filmstrip", "params", "warnings"}
+# Colonnes ajoutées après coup (bases existantes) : ajoutées au démarrage si elles manquent.
+MIGRATIONS = {
+    "jobs": {
+        "project_id": "TEXT",        # projet qui a lancé le rendu (NULL : rendu d'avant les projets)
+        "priority": "REAL",          # ordre dans la file (plus petit = plus tôt) ; NULL = created_at
+        "lane": "TEXT",              # voie du worker : gpu (calcul sur ce PC) | remote (ZeroGPU) | cpu (assemblage)
+    },
+}
+
+JSON_FIELDS = {"info", "filmstrip", "params", "warnings", "state"}
 
 
 def data_dir() -> Path:
@@ -96,6 +113,14 @@ def init() -> None:
     with connect() as c:
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
+        for table, cols in MIGRATIONS.items():
+            have = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
+            for col, kind in cols.items():
+                if col not in have:
+                    try:
+                        c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
+                    except sqlite3.OperationalError:   # ajoutée au même moment par l'autre process (API / worker)
+                        pass
 
 
 def _row(row: sqlite3.Row | None) -> dict | None:
@@ -148,26 +173,69 @@ def delete(table: str, obj_id: str) -> None:
         c.execute(f"DELETE FROM {table} WHERE id = ?", (obj_id,))
 
 
-def claim_next_job() -> dict | None:
-    """Passe atomiquement le plus ancien job `queued` en `running`."""
+# Ordre de la file : priorité choisie (déplacements), sinon ordre d'arrivée.
+QUEUE_ORDER = "COALESCE(priority, created_at), created_at"
+ACTIVE = ("queued", "running", "cancelling", "pausing")
+
+
+def claim_next_job(lane: str | None = None) -> dict | None:
+    """Passe atomiquement le premier job `queued` (de cette voie) en `running`. File en pause : rien n'est pris."""
+    if get_meta("queue_paused") == "1":
+        return None
+    where = "status = 'queued'" + (" AND COALESCE(lane, 'gpu') = ?" if lane else "")
+    args: list = [time.time()] + ([lane] if lane else [])
     with connect() as c:
         row = c.execute(
             "UPDATE jobs SET status = 'running', started_at = ? WHERE id = ("
-            " SELECT id FROM jobs WHERE status = 'queued' ORDER BY created_at LIMIT 1"
+            f" SELECT id FROM jobs WHERE {where} ORDER BY {QUEUE_ORDER} LIMIT 1"
             ") RETURNING *",
-            (time.time(),),
+            args,
         ).fetchone()
         return _row(row)
 
 
-def jobs_ahead(created_at: float) -> int:
-    """Rendus en cours ou en attente créés avant celui-ci (le worker les traite un par un ; ceux en pause ne comptent pas)."""
+def jobs_ahead(job: dict) -> int:
+    """Rendus qui passeront avant celui-ci dans sa voie : celui en cours et ceux placés plus haut dans la file
+    (ceux en pause ne comptent pas ; les autres voies tournent en parallèle)."""
+    key = job.get("priority") if job.get("priority") is not None else job["created_at"]
     with connect() as c:
         row = c.execute(
-            "SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued', 'running', 'cancelling', 'pausing') AND created_at < ?",
-            (created_at,),
+            "SELECT COUNT(*) AS n FROM jobs WHERE COALESCE(lane, 'gpu') = ? AND id != ? AND ("
+            " status IN ('running', 'cancelling', 'pausing')"
+            " OR (status = 'queued' AND (COALESCE(priority, created_at) < ?"
+            "     OR (COALESCE(priority, created_at) = ? AND created_at < ?))))",
+            (job.get("lane") or "gpu", job["id"], key, key, job["created_at"]),
         ).fetchone()
     return row["n"]
+
+
+def queue_rows() -> list[dict]:
+    """Tout ce qui attend ou tourne, dans l'ordre de la file (en cours d'abord), plus les rendus en pause ou à vérifier."""
+    with connect() as c:
+        rows = c.execute(
+            "SELECT * FROM jobs WHERE status IN ('queued', 'running', 'cancelling', 'pausing', 'paused', 'review') "
+            f"ORDER BY CASE WHEN status IN ('running', 'cancelling', 'pausing') THEN 0 WHEN status = 'queued' THEN 1 "
+            f"ELSE 2 END, {QUEUE_ORDER}"
+        ).fetchall()
+    return [_row(r) for r in rows]
+
+
+def move_job(job_id: str, where: str) -> None:
+    """Déplace un rendu en attente : top | up | down | bottom (parmi les rendus en attente)."""
+    with connect() as c:
+        rows = c.execute(f"SELECT id, COALESCE(priority, created_at) AS p FROM jobs WHERE status = 'queued' "
+                         f"ORDER BY {QUEUE_ORDER}").fetchall()
+        ids = [r["id"] for r in rows]
+        if job_id not in ids:
+            raise ValueError("Ce rendu n'est pas en attente.")
+        i = ids.index(job_id)
+        ids.pop(i)
+        j = {"top": 0, "up": max(0, i - 1), "down": min(len(ids), i + 1), "bottom": len(ids)}[where]
+        ids.insert(j, job_id)
+        # Renumérotation : priorités espacées à partir de la plus petite actuelle (l'ordre des autres ne change pas).
+        base = min((r["p"] for r in rows), default=time.time())
+        for k, jid in enumerate(ids):
+            c.execute("UPDATE jobs SET priority = ? WHERE id = ?", (base + k * 0.001, jid))
 
 
 def job_status(job_id: str) -> str | None:

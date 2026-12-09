@@ -2,6 +2,9 @@
 
 Lancement : python -m app.worker.main
 Pour un GPU distant, il suffit de lancer ce même worker sur la machine GPU avec data/ partagé.
+
+Plusieurs voies en parallèle (app/lanes.py) : un seul calcul sur la carte graphique de ce PC à la fois (la mémoire
+est partagée, Wan est déjà à la limite), pendant que les rendus ZeroGPU et les assemblages avancent à côté.
 """
 from __future__ import annotations
 
@@ -11,6 +14,7 @@ import traceback
 from pathlib import Path
 
 from app import db
+from app.lanes import LANES
 from app.api.routes_faces import load_person_assets
 from app.worker.zerogpu_client import RemoteCancelled, ZeroGPUClient, wait_until_ready
 from src import character_local, media, review
@@ -35,6 +39,11 @@ def remote_payload(params: dict, mappings: list[FaceMapping], start: float, leng
                            "tone": fm.person.tone.to_dict() if fm.person.tone is not None else None}
         items.append({"t": fm.target["t"], "box": fm.target["box"], "person": pid, "label": fm.label})
     return {"level": params.get("level") or FACE, "stabilize": bool(params["stabilize"]), "mappings": items, "people": people}
+
+
+# Calcul sur la carte graphique de ce PC : une seule tâche à la fois, quelle que soit la voie qui la demande
+# (la voie gpu le prend pour tout le rendu ; un rendu niveau 4 du Space le prend pour la retouche du visage).
+GPU_LOCK = threading.RLock()
 
 
 # Étapes annoncées par le Space du niveau 4 (desc de sa progression) → étapes affichées dans l'appli.
@@ -187,7 +196,9 @@ def run_character(job: dict, source: Path, opts: RenderOptions, mappings: list[F
         current = target
 
     if params.get("face_pass", not head):
-        stats.warnings += face_pass(out / "swapped.mp4", local, out, progress, restore=True)
+        progress("face", 0, max(1, stats.frames))   # affiché pendant l'attente de la carte (autre rendu en cours)
+        with GPU_LOCK:
+            stats.warnings += face_pass(out / "swapped.mp4", local, out, progress, restore=True)
     progress("assemble", 0, 1)
     stats.swapped = stats.frames
     assemble(source, segment, out / "swapped.mp4", opts, out / "result.mp4", out)
@@ -394,7 +405,9 @@ def main() -> None:
             else:  # rendu local : le point de reprise permet de continuer où il s'était arrêté
                 db.update("jobs", j["id"], status="paused", error="Interrompu (worker ou PC redémarré) : clique sur Reprendre. "
                           "Le calcul repart du dernier point enregistré (au plus ~2 min perdues).")
-    print("Worker prêt, en attente de jobs…", flush=True)
+    parallel = bool((load_config().get("queue") or {}).get("parallel", True))
+    print(f"Worker prêt ({'voies ' + ', '.join(LANES) if parallel else 'une tâche à la fois'}), en attente de jobs…",
+          flush=True)
 
     def beat() -> None:   # signe de vie même pendant les étapes longues et muettes (démarrage de ComfyUI, modèles)
         while True:
@@ -402,30 +415,51 @@ def main() -> None:
             time.sleep(3)
 
     threading.Thread(target=beat, daemon=True).start()
-    while True:
-        db.set_meta("worker_heartbeat", str(time.time()))
-        job = db.claim_next_job()
+    if not parallel:
+        lane_loop(None)
+        return
+    for lane in LANES[1:]:
+        threading.Thread(target=lane_loop, args=(lane,), name=f"lane-{lane}", daemon=True).start()
+    lane_loop(LANES[0])
+
+
+def lane_loop(lane: str | None, stop: threading.Event | None = None) -> None:
+    """Dépile les jobs d'une voie (None : toutes les voies, un job à la fois). Une erreur n'arrête jamais la boucle."""
+    while not (stop and stop.is_set()):
+        try:
+            job = db.claim_next_job(lane)
+        except Exception:   # base verrouillée un instant, etc. : on réessaie
+            traceback.print_exc()
+            job = None
         if job is None:
             time.sleep(1)
             continue
-        print(f"→ job {job['id']} ({job['params']['start']:.1f}–{job['params']['end']:.1f} s)", flush=True)
-        follow_profile()
-        try:
-            run_job(job)
-            print(f"✓ job {job['id']}", flush=True)
-        except Cancelled:
-            db.update("jobs", job["id"], status="cancelled", finished_at=time.time())
-            print(f"× job {job['id']} annulé", flush=True)
-        except Paused:
-            db.update("jobs", job["id"], status="paused")
-            print(f"‖ job {job['id']} en pause", flush=True)
-        except Exception as exc:
-            traceback.print_exc()
-            if job["params"].get("review_step"):   # la vérification reste possible : seule cette étape a échoué
-                back_to_review(job["id"], job["params"], error=str(exc)[:500])
-            else:
-                db.update("jobs", job["id"], status="error", error=str(exc)[:500], finished_at=time.time())
+        tag = f"[{lane}] " if lane else ""
+        print(f"{tag}→ job {job['id']} ({job['params']['start']:.1f}–{job['params']['end']:.1f} s)", flush=True)
+        if lane in (None, "gpu"):
+            with GPU_LOCK:
+                follow_profile()
+                process(job, tag)
+        else:
+            process(job, tag)
 
+
+def process(job: dict, tag: str = "") -> None:
+    try:
+        run_job(job)
+        print(f"{tag}✓ job {job['id']}", flush=True)
+    except Cancelled:
+        db.update("jobs", job["id"], status="cancelled", finished_at=time.time())
+        print(f"{tag}× job {job['id']} annulé", flush=True)
+    except Paused:
+        db.update("jobs", job["id"], status="paused")
+        print(f"{tag}‖ job {job['id']} en pause", flush=True)
+    except Exception as exc:
+        traceback.print_exc()
+        if job["params"].get("review_step"):   # la vérification reste possible : seule cette étape a échoué
+            back_to_review(job["id"], job["params"], error=str(exc)[:500])
+        else:
+            db.update("jobs", job["id"], status="error", error=str(exc)[:500], finished_at=time.time())
 
 if __name__ == "__main__":
     main()

@@ -109,6 +109,20 @@ et l'étiquette. Un rendu terminé se rouvre avec « Revoir les images ». Régl
 
 Pas encore avec l'option GPU (ZeroGPU) ni au niveau 4 : le détail image par image reste sur le Space.
 
+## Projets et file d'attente
+
+- **Projets** (barre de gauche) : chaque création (vidéo, passage, personnes, niveau, rendus) est un projet. On passe
+  de l'un à l'autre d'un clic, rien n'est perdu (l'état est enregistré sur le serveur). Menu « … » : renommer,
+  « Mêmes personnes, autre vidéo », dupliquer (variante), archiver, supprimer (les rendus restent dans l'historique).
+- **À la chaîne** : à l'étape Rendu, « En file, puis vidéo suivante » met le rendu dans la file et ouvre aussitôt un
+  projet avec les mêmes personnes et le même niveau : il ne reste qu'à choisir la vidéo et placer les visages.
+- **File d'attente** (pastille en haut) : tous les rendus de tous les projets, en direct. Changer l'ordre (en tête,
+  monter, descendre), mettre un rendu de côté, reprendre, annuler, mettre toute la file en pause, la vider.
+  L'onglet Historique liste les rendus finis (recherche, filtre, téléchargement).
+- **En parallèle** : le worker tourne sur trois voies (`app/lanes.py`). Un seul calcul à la fois sur la carte
+  graphique de ce PC (niveaux 1-3, Wan : sa mémoire est partagée), pendant que les rendus ZeroGPU et les assemblages
+  avancent à côté. `queue.parallel: false` dans `config.yaml` revient à un rendu à la fois.
+
 ## Montage (TikTok, Reels, Shorts)
 
 Bouton « Montage » en haut de l'appli : enchaîne plusieurs rendus terminés en une seule vidéo à partager.
