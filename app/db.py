@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -97,9 +98,27 @@ def folder(kind: str, obj_id: str) -> Path:
     return data_dir() / kind / obj_id
 
 
+_keepers: dict[str, sqlite3.Connection] = {}
+_keepers_lock = threading.Lock()
+
+
+def _keep_open(path: str) -> None:
+    """Connexion témoin, jamais utilisée, ouverte tant que le process vit. Sans elle, sous Windows, la dernière
+    connexion fermée efface les fichiers WAL pendant qu'une autre voie du worker en ouvre une : « disk I/O error »
+    et écriture perdue. Tant qu'une connexion reste ouverte, les fichiers WAL ne sont jamais effacés."""
+    if path in _keepers:
+        return
+    with _keepers_lock:
+        if path not in _keepers:
+            _keepers[path] = sqlite3.connect(path, timeout=30, check_same_thread=False)
+
+
 @contextmanager
 def connect() -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(db_path(), timeout=15)
+    path = str(db_path())
+    if Path(path).parent.is_dir():
+        _keep_open(path)
+    conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         yield conn
