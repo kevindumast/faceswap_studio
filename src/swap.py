@@ -61,6 +61,7 @@ class SwapState:
     def __init__(self):
         self.shift: np.ndarray | None = None
         self.prev_fake: np.ndarray | None = None   # visage généré de l'image précédente (espace aligné), anti-scintillement
+        self.prev_occ: np.ndarray | None = None    # masque d'occultation précédent (espace aligné), lissé dans le temps
 
 
 def color_shift(fake: np.ndarray, original: np.ndarray, max_shift: np.ndarray = MAX_SHIFT) -> np.ndarray | None:
@@ -121,20 +122,28 @@ def color_transfer_params(fake: np.ndarray, original: np.ndarray) -> np.ndarray 
 def temporal_blend(fake: np.ndarray, state: SwapState, strength: float, sigma: float) -> np.ndarray:
     """Anti-scintillement : le visage est généré image par image, sans mémoire ; sa texture (barbe, reflets, détails
     inventés par la netteté) et sa luminosité changent un peu d'une image à l'autre, ce qui « saute » à l'œil.
-    Dans l'espace aligné (le visage y reste en place), chaque pixel est mélangé avec l'image précédente, d'autant
-    moins qu'il a changé : les petites variations sont lissées, un vrai mouvement (bouche, clignement) passe tel quel."""
+    Dans l'espace aligné, l'image précédente est d'abord recalée sur la nouvelle (flot optique : la bouche qui s'ouvre,
+    les yeux qui bougent), puis chaque pixel est mélangé avec elle, d'autant moins que l'écart restant est grand :
+    les variations de texture sont lissées, un vrai changement (clignement, dents qui apparaissent) passe tel quel."""
     prev = state.prev_fake
     if prev is None or prev.shape != fake.shape:
         state.prev_fake = fake
         return fake
+    n = fake.shape[0]
+    small = 128 if n > 128 else n          # flot calculé en petit : rapide, et assez précis pour un visage aligné
+    g0 = cv2.cvtColor(cv2.resize(prev, (small, small), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    g1 = cv2.cvtColor(cv2.resize(fake, (small, small), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    flow = cv2.calcOpticalFlowFarneback(g1, g0, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+    flow = cv2.resize(flow, (n, n), interpolation=cv2.INTER_LINEAR) * (n / small)
+    gx, gy = np.meshgrid(np.arange(n, dtype=np.float32), np.arange(n, dtype=np.float32))
+    warped = cv2.remap(prev, gx + flow[..., 0], gy + flow[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     cur = fake.astype(np.float32)
-    old = prev.astype(np.float32)
-    d = cv2.GaussianBlur(np.abs(cur - old).mean(axis=2), (0, 0), 1.5)
+    old = warped.astype(np.float32)
+    d = cv2.GaussianBlur(np.abs(cur - old).mean(axis=2), (0, 0), 2.0)
     w = (strength * np.exp(-(d / sigma) ** 2))[..., None]
     out = (cur * (1 - w) + old * w).clip(0, 255).astype(np.uint8)
     state.prev_fake = out
     return out
-
 
 def _transfer_lab(img: np.ndarray, params: np.ndarray, weight: np.ndarray) -> np.ndarray:
     lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
@@ -241,6 +250,24 @@ def swap_face(frame: np.ndarray, target_face, source_face, state: SwapState | No
         fake = temporal_blend(fake, state, temporal, float(rcfg.get("swap_temporal_sigma", 18.0)))
     mask = paste_mask(float(rcfg.get("swap_mask_erode", 0.1)), float(rcfg.get("swap_mask_blur", 0.02)), fake.shape[0])
     occlusion = occlusion_mask(frame, base_M, fake.shape[0]) if rcfg.get("occlusion_mask", True) else None
+    keep = float(rcfg.get("occlusion_smoothing", 0.0))
+    if keep > 0 and state is not None:
+        # Main devant le visage : la segmentation hésite d'une image à l'autre (un œil, le nez apparaissent puis
+        # disparaissent), et quand elle ne trouve presque rien elle renvoie None (collage sans masque) : le visage
+        # « saute ». Le masque est donc lissé dans l'espace aligné (il suit le visage) et revient progressivement à 1.
+        prev = state.prev_occ
+        if prev is not None and (occlusion is None or prev.shape == occlusion.shape):
+            if occlusion is None:   # segmentation sans résultat (main qui couvre presque tout) : on garde le masque
+                occlusion = 0.92 * prev + 0.08   # précédent, qui ne s'efface que lentement
+            elif rcfg.get("occlusion_hold", False):
+                # Une zone visible à l'image précédente le reste encore un peu (s'efface en quelques images) :
+                # un œil masqué une ou deux images par erreur ne laisse plus réapparaître l'œil d'origine.
+                occlusion = np.maximum(occlusion, keep * prev)
+            else:
+                occlusion = keep * prev + (1 - keep) * occlusion
+            if occlusion is not None and float(occlusion.min()) > 0.98:
+                occlusion = None
+        state.prev_occ = occlusion
     if occlusion is not None:
         mask = mask * occlusion
     return paste(frame, fake, M, mask)

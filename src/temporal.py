@@ -28,6 +28,20 @@ class TargetTracker:
         self.prev_kps = None
         self.missed = 0
         self.since_verify = verify_every
+        try:
+            from .config import load_config
+            rcfg = load_config().get("render", {}) or {}
+        except Exception:   # noqa: BLE001 (tests sans configuration)
+            rcfg = {}
+        # « oneeuro » : filtre One Euro (repères quasi immobiles au repos, suivi sans retard quand la tête bouge vite) ;
+        # sinon moyenne glissante adaptative (comportement d'origine).
+        self.mode = str(rcfg.get("smoothing_mode", "ema"))
+        self.min_cutoff = float(rcfg.get("smoothing_min_cutoff", 1.2))   # Hz : plus bas = plus stable au repos
+        self.beta = float(rcfg.get("smoothing_beta", 4.0))               # plus haut = moins de retard en mouvement
+        self.fps = float(rcfg.get("smoothing_fps", 30.0))
+        self._dx: np.ndarray | None = None
+        self.hold_swap = int(rcfg.get("track_hold_swap", 0))   # images où le dernier visage est gardé s'il est perdu
+        self.last_face = None
 
     def _by_identity(self, faces: list):
         best, best_score = None, -1.0
@@ -53,6 +67,9 @@ class TargetTracker:
         """
         kps = np.asarray(face.kps, dtype=np.float32)
         bbox = np.asarray(face.bbox[:4], dtype=np.float32)
+        if self.mode == "oneeuro" and self.smoothing > 0:
+            self._one_euro(face, kps, bbox)
+            return
         if self.prev_kps is not None and self.smoothing > 0:
             size = max(np.sqrt(area(bbox)), 1.0)
             motion = float(np.mean(np.linalg.norm(kps - self.prev_kps, axis=1))) / size
@@ -63,6 +80,34 @@ class TargetTracker:
             face.bbox = bbox
         self.prev_kps = kps
         self.prev_bbox = bbox
+
+    def _one_euro(self, face, kps: np.ndarray, bbox: np.ndarray) -> None:
+        """Filtre One Euro (Casiez et al. 2012) sur les 5 repères et la boîte, en unités de taille du visage :
+        la coupure monte avec la vitesse, donc le tremblement disparaît au repos sans traîner derrière un mouvement."""
+        x = np.concatenate([kps.reshape(-1), bbox])
+        if self.prev_kps is None or self.prev_bbox is None:
+            self._dx = np.zeros_like(x)
+            self.prev_kps, self.prev_bbox = kps, bbox
+            return
+        prev = np.concatenate([self.prev_kps.reshape(-1), np.asarray(self.prev_bbox[:4], np.float32)])
+        size = max(float(np.sqrt(area(bbox))), 1.0)
+        te = 1.0 / self.fps
+
+        def alpha(cutoff: np.ndarray | float) -> np.ndarray | float:
+            tau = 1.0 / (2 * np.pi * cutoff)
+            return 1.0 / (1.0 + tau / te)
+
+        dx = (x - prev) / te / size                       # vitesse en tailles de visage par seconde
+        a_d = alpha(1.0)
+        self._dx = a_d * dx + (1 - a_d) * (self._dx if self._dx is not None else dx)
+        speed = np.abs(self._dx)
+        # Vitesse commune à tous les points (le visage bouge d'un bloc) : pas de déformation entre repères.
+        cutoff = self.min_cutoff + self.beta * float(np.mean(speed))
+        a = alpha(cutoff)
+        out = (a * x + (1 - a) * prev).astype(np.float32)
+        kps_s, bbox_s = out[:-4].reshape(kps.shape), out[-4:]
+        face.kps, face.bbox = kps_s, bbox_s
+        self.prev_kps, self.prev_bbox = kps_s, bbox_s
 
     def update(self, faces: list, embed: Callable[[object], None], refine: Callable[[object], None] | None = None):
         """Renvoie le visage à swapper pour cette frame (ou None). `embed(face)` calcule l'embedding à la demande ;
@@ -82,9 +127,16 @@ class TargetTracker:
             if refine is not None:
                 refine(face)
             self.smooth(face)
+            self.last_face = face
             return face
         self.missed += 1
-        if self.missed > self.hold_frames:
+        if self.last_face is not None and self.missed <= self.hold_swap:
+            # Visage perdu quelques images (main devant, flou de mouvement) : on continue de remplacer à sa dernière
+            # position. Sans ça, le visage d'origine réapparaît une image ou deux au milieu du remplacement : il « saute ».
+            import copy
+            return copy.copy(self.last_face)
+        if self.missed > max(self.hold_frames, self.hold_swap):
+            self.last_face = None
             self.prev_kps = None
             self.prev_bbox = None
             self.since_verify = self.verify_every
