@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from app import db
+from app.lanes import lane_of
 from src import media, models, review
 from src.config import load_config
 from src.faces import face_crop
@@ -79,6 +80,7 @@ class JobIn(BaseModel):
     restore: bool = False         # option « netteté » (niveaux 1 et 2 uniquement) : voir src/restore.py
     review: bool = False          # rendu sur ce PC : arrêt avant l'assemblage si des visages sont mal suivis
     consent: bool = False
+    project_id: str | None = None # projet qui lance le rendu (rangement, file d'attente)
 
 
 def check_level(level: str, use_gpu: bool, active_mappings: int, length: float = 0.0, restore: bool = False,
@@ -200,7 +202,9 @@ def public(job: dict) -> dict:
         "elapsed": elapsed,
         "eta": eta,
         "sec_per_frame": job["sec_per_frame"],
-        "queue_ahead": db.jobs_ahead(job["created_at"]) if job["status"] == "queued" else 0,
+        "queue_ahead": db.jobs_ahead(job) if job["status"] == "queued" else 0,
+        "project_id": job.get("project_id"),
+        "lane": job.get("lane") or lane_of(params),
         # ZeroGPU calcule l'extrait d'un coup : rien à reprendre ; corrections et assemblage : courts, pas de pause.
         "pausable": not params.get("use_gpu") and not params.get("review_step"),
         "error": job["error"],
@@ -226,8 +230,14 @@ def _reviewable(job_id: str) -> bool:
 
 
 @router.get("")
-def list_jobs() -> list[dict]:
-    return [public(j) for j in db.all_rows("jobs", 30)]
+def list_jobs(project_id: str | None = None, limit: int = 30) -> list[dict]:
+    limit = max(1, min(limit, 500))
+    if project_id:
+        with db.connect() as c:
+            rows = c.execute("SELECT * FROM jobs WHERE project_id = ? ORDER BY created_at DESC LIMIT ?",
+                             (project_id, limit)).fetchall()
+        return [public(db._row(r)) for r in rows]
+    return [public(j) for j in db.all_rows("jobs", limit)]
 
 
 @router.post("")
@@ -257,9 +267,12 @@ def create_job(body: JobIn) -> dict:
 
     freeze(body.face_set_id)   # les personnes de ce rendu ne changeront plus (voir routes_faces)
     job_id = db.new_id()
-    params = body.model_dump(exclude={"video_id", "face_set_id", "consent"}) | {"video_title": video["title"]}
+    if body.project_id and not db.get("projects", body.project_id):
+        raise HTTPException(404, "Projet introuvable.")
+    params = body.model_dump(exclude={"video_id", "face_set_id", "consent", "project_id"}) | {"video_title": video["title"]}
     db.insert("jobs", id=job_id, video_id=body.video_id, face_set_id=body.face_set_id, params=params,
-              status="queued", total=round(length * output_fps(video["info"], body.limit_fps)), created_at=time.time())
+              status="queued", total=round(length * output_fps(video["info"], body.limit_fps)), created_at=time.time(),
+              project_id=body.project_id, lane=lane_of(params))
     return public(db.get("jobs", job_id))
 
 
@@ -497,7 +510,7 @@ def post_review(job_id: str, body: ReviewIn) -> dict:
     plan.save()
     if any(e and e.get("dirty") for e in plan.frames):
         db.update("jobs", job_id, status="queued", stage="fix", done=0, total=len(plan.frames), error=None,
-                  params={**job["params"], "review_step": "fix"})
+                  params={**job["params"], "review_step": "fix"}, lane="gpu")
     return public(db.get("jobs", job_id))
 
 
@@ -509,7 +522,7 @@ def assemble_reviewed(job_id: str) -> dict:
     if any(e and e.get("dirty") for e in _plan(job_id).frames):
         raise HTTPException(409, "Des corrections ne sont pas encore calculées : relance le recalcul avant d'assembler.")
     db.update("jobs", job_id, status="queued", stage="assemble", done=0, total=1, error=None,
-              params={**job["params"], "review_step": "assemble"})
+              params={**job["params"], "review_step": "assemble"}, lane="cpu")
     return public(db.get("jobs", job_id))
 
 

@@ -93,7 +93,7 @@ interface Item {
 
 export function MontageStudio({ open, onClose }: { open: boolean; onClose: () => void }) {
   const qc = useQueryClient();
-  const jobs = useQuery({ queryKey: ["jobs"], queryFn: api.jobs, enabled: open, refetchInterval: open ? 5000 : false });
+  const jobs = useQuery({ queryKey: ["jobs"], queryFn: () => api.jobs(), enabled: open, refetchInterval: open ? 5000 : false });
   const montages = useQuery({
     queryKey: ["montages"],
     queryFn: api.montages,

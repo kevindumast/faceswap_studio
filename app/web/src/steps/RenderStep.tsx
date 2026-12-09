@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowLeft, ArrowRight, Check, Clapperboard, Cpu, Download, Film, Loader2, Pause, Play, RotateCcw, ScanSearch, Scissors, Sparkle, Sparkles, Wand2, X, Zap } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, ListOrdered, ListPlus, UserRoundPlus, Clapperboard, Cpu, Download, Film, Loader2, Pause, Play, RotateCcw, ScanSearch, Scissors, Sparkle, Sparkles, Wand2, X, Zap } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ApiError, api, type Job, type JobParams, type Level, type Mapping, type CharacterEngine, type Resolution, type Status, type Video } from "../lib/api";
 import { levelInfo } from "../lib/levels";
@@ -12,7 +12,7 @@ import { Compare } from "../components/Compare";
 import { openEngineSettings } from "../components/EngineSettings";
 import { chrono } from "../components/SpaceStatus";
 import { ReferenceThumb } from "../components/PersonReference";
-import { parseStage, type StageKey } from "../lib/stages";
+import { jobProgress as overall, parseStage, type StageKey } from "../lib/stages";
 import type { Selection } from "../components/trimmer/Trimmer";
 import { PersonBadge } from "./FacesStep";
 import { ReviewStep } from "./ReviewStep";
@@ -27,14 +27,28 @@ type Props = {
   level: Level;
   consent: boolean;
   jobId: string | null;
+  projectId: string | null;
   onJob: (id: string | null) => void;
   onEditSegment: () => void;
+  /** Nouveau projet vide (le projet actuel et ses rendus restent dans la barre des projets). */
   onNewVideo: () => void;
+  /** Nouveau projet avec les mêmes personnes et le même niveau : génération à la chaîne, vidéo après vidéo. */
+  onNextVideo: () => void;
+  onOpenQueue: () => void;
 };
 
 const TERMINAL = ["done", "error", "cancelled"];
 
 export function RenderStep(p: Props) {
+  return (
+    <>
+      <RenderBody {...p} />
+      <ProjectRenders {...p} />
+    </>
+  );
+}
+
+function RenderBody(p: Props) {
   const job = useQuery({
     queryKey: ["job", p.jobId],
     queryFn: () => api.job(p.jobId!),
@@ -80,8 +94,62 @@ export function RenderStep(p: Props) {
   }
   if (j.status === "paused") return <PausedView job={j} video={p.video} />;
   if (j.status === "review") return <ReviewStep job={j} />;
-  return <Running job={j} video={p.video} worker={p.status?.worker ?? true} />;
+  return <Running job={j} video={p.video} worker={p.status?.worker ?? true} onNextVideo={p.onNextVideo} onOpenQueue={p.onOpenQueue} onNewSetup={() => p.onJob(null)} />;
 }
+
+/** Rendus de ce projet (variantes, passages) : un clic pour afficher l'un ou l'autre. */
+function ProjectRenders(p: Props) {
+  const jobs = useQuery({
+    queryKey: ["jobs", "project", p.projectId],
+    queryFn: () => api.jobs(p.projectId!, 50),
+    enabled: !!p.projectId,
+    refetchInterval: 4000,
+  });
+  const list = jobs.data ?? [];
+  if (list.length < 2 && (list.length === 0 || list[0].id === p.jobId)) return null;
+  return (
+    <section className="mt-10">
+      <h2 className="mb-3 font-mono text-[11px] tracking-[0.18em] text-faint uppercase">Rendus de ce projet · {list.length}</h2>
+      <div className="flex gap-3 overflow-x-auto pb-2">
+        {list.map((j) => {
+          const current = j.id === p.jobId;
+          return (
+            <button
+              key={j.id}
+              onClick={() => p.onJob(j.id)}
+              className={cx("w-40 shrink-0 rounded-xl bg-raised p-1.5 text-left ring-1 transition-colors", current ? "ring-accent" : "ring-line hover:ring-line-strong")}
+            >
+              <div className="relative aspect-video overflow-hidden rounded-lg bg-black">
+                <img src={j.status === "done" ? j.preview_url : `/api/videos/${j.video_id}/poster.jpg`} alt="" className="size-full object-cover" onError={(e) => (e.currentTarget.style.visibility = "hidden")} />
+                {["running", "queued", "pausing", "cancelling"].includes(j.status) && (
+                  <span className="absolute inset-x-0 bottom-0 bg-black/70 px-1.5 py-0.5 font-mono text-[10px] text-accent tabular">
+                    {j.status === "queued" ? "en attente" : `${Math.round(overall(j) * 100)} %`}
+                  </span>
+                )}
+              </div>
+              <div className="mt-1.5 px-0.5 text-[12px] font-medium">Niv. {levelInfo(j.params.level).step} · {seconds(j.params.end - j.params.start)}</div>
+              <div className="px-0.5 font-mono text-[10px] text-faint">
+                {timecode(j.params.start, p.video.info!.fps, false)} · {STATUS_TEXT[j.status]}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+const STATUS_TEXT: Record<Job["status"], string> = {
+  queued: "en attente",
+  running: "en cours",
+  cancelling: "annulation",
+  pausing: "pause…",
+  paused: "en pause",
+  review: "à vérifier",
+  cancelled: "annulé",
+  done: "terminé",
+  error: "erreur",
+};
 
 function Setup(p: Props) {
   const qc = useQueryClient();
@@ -188,8 +256,9 @@ function Setup(p: Props) {
   const cropOf = (m: Mapping) => (scan.data ? scan.data.faces[faceIndex(scan.data, m)]?.crop : undefined);
 
   const launch = useMutation({
-    mutationFn: () =>
+    mutationFn: (_then: "watch" | "next") =>
       api.createJob({
+        project_id: p.projectId,
         video_id: p.video.id,
         face_set_id: p.faceSetId,
         start: p.selection.start,
@@ -207,10 +276,13 @@ function Setup(p: Props) {
         limit_fps: highFps && limitFps,
         consent: p.consent,
       }),
-    onSuccess: (j) => {
+    onSuccess: (j, then) => {
       qc.setQueryData(["job", j.id], j);
       qc.invalidateQueries({ queryKey: ["jobs"] });
+      qc.invalidateQueries({ queryKey: ["queue"] });
+      qc.invalidateQueries({ queryKey: ["projects"] });
       p.onJob(j.id);
+      if (then === "next") p.onNextVideo();   // le rendu reste dans la file, on prépare déjà la vidéo suivante
     },
   });
 
@@ -218,7 +290,7 @@ function Setup(p: Props) {
 
   return (
     <div>
-      <SectionTitle eyebrow="Étape 4 · Rendu" title="Dernières options, puis on lance" subtitle="Le calcul tourne en arrière-plan : tu peux fermer l'onglet et revenir, il sera dans l'historique." />
+      <SectionTitle eyebrow="Étape 4 · Rendu" title="Dernières options, puis on lance" subtitle="Le rendu part dans la file d'attente et tourne en arrière-plan : tu peux préparer d'autres projets, fermer l'onglet et revenir." />
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
         <Card className="p-5 sm:p-6">
           <h2 className="mb-4 font-medium">Récapitulatif</h2>
@@ -544,17 +616,30 @@ function Setup(p: Props) {
                   {output === "full" ? ` + ${duration(fullExtra)} recopie` : ""}
                 </div>
               </div>
-              <Button
-                variant="primary"
-                size="lg"
-                loading={launch.isPending}
-                disabled={!active.length || blockedByGpu || tooLong || badCount}
-                title={blockedByGpu ? "Ce niveau nécessite l'option GPU" : tooLong ? "Passage trop long pour le niveau 4" : badCount ? `${maxPeople} personnes au plus au niveau 4` : undefined}
-                onClick={() => launch.mutate()}
-                icon={<Wand2 className="size-4" />}
-              >
-                Lancer le rendu
-              </Button>
+              <div className="flex flex-col items-end gap-2">
+                <Button
+                  variant="primary"
+                  size="lg"
+                  loading={launch.isPending && launch.variables === "watch"}
+                  disabled={!active.length || blockedByGpu || tooLong || badCount || launch.isPending}
+                  title={blockedByGpu ? "Ce niveau nécessite l'option GPU" : tooLong ? "Passage trop long pour le niveau 4" : badCount ? `${maxPeople} personnes au plus au niveau 4` : undefined}
+                  onClick={() => launch.mutate("watch")}
+                  icon={<Wand2 className="size-4" />}
+                >
+                  Lancer le rendu
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  loading={launch.isPending && launch.variables === "next"}
+                  disabled={!active.length || blockedByGpu || tooLong || badCount || launch.isPending}
+                  onClick={() => launch.mutate("next")}
+                  icon={<ListPlus className="size-3.5" />}
+                  title="Le rendu part dans la file ; un nouveau projet s'ouvre avec les mêmes personnes et le même niveau"
+                >
+                  En file, puis vidéo suivante
+                </Button>
+              </div>
             </div>
           </div>
         </Card>
@@ -704,43 +789,6 @@ function stagesOf(j: Job): Stage[] {
   return j.params.use_gpu ? REMOTE_STAGES : STAGES;
 }
 
-function overall(j: Job): number {
-  if (j.status === "queued") return 0;
-  const frac = j.total ? j.done / j.total : 0;
-  const { key, pass, passes } = parseStage(j.stage);
-  const before = (pass - 1) / passes; // part déjà faite par les passages précédents (niveau 4, une personne chacun)
-  switch (key) {
-    case "cut":
-      return 0.03;
-    case "wake":
-      return pass > 1 ? 0.07 + gpuShare(j) * before : 0.04;
-    case "queue":
-      return pass > 1 ? 0.07 + gpuShare(j) * before : 0.05;
-    case "gpu":
-      return pass > 1 ? 0.07 + gpuShare(j) * before : 0.06;
-    case "swap":
-      return j.params.use_gpu ? 0.07 + 0.88 * frac : 0.05 + 0.9 * frac;
-    case "fix":
-      return 0.02 + 0.97 * frac;
-    case "pose":
-    case "mask":
-    case "generate":
-    case "retry":
-      return 0.07 + gpuShare(j) * (before + frac / passes); // progression du Space niveau 4, en ‰
-    case "face":
-      return 0.07 + gpuShare(j) + (0.95 - 0.07 - gpuShare(j)) * frac;
-    case "assemble":
-      return 0.97;
-    default:
-      return 0;
-  }
-}
-
-/** Part de la barre pour les passages sur le Space (niveau 4) : un peu moins s'il reste le visage à refaire sur ce PC. */
-function gpuShare(j: Job): number {
-  return j.params.level === "character" && j.params.face_pass !== false ? 0.7 : 0.88;
-}
-
 /** Secondes passées dans l'étape en cours (mesurées dans le navigateur, depuis le dernier changement d'étape). */
 function useStageClock(stage: Job["stage"]): number {
   const [since, setSince] = useState(() => Date.now());
@@ -872,7 +920,7 @@ function PausedView({ job, video }: { job: Job; video: Video }) {
   );
 }
 
-function Running({ job, video, worker }: { job: Job; video: Video; worker: boolean }) {
+function Running({ job, video, worker, onNextVideo, onOpenQueue, onNewSetup }: { job: Job; video: Video; worker: boolean; onNextVideo: () => void; onOpenQueue: () => void; onNewSetup: () => void }) {
   const qc = useQueryClient();
   const cancel = useMutation({ mutationFn: () => api.cancelJob(job.id), onSuccess: (j) => qc.setQueryData(["job", j.id], j) });
   const pause = useMutation({ mutationFn: () => api.pauseJob(job.id), onSuccess: (j) => qc.setQueryData(["job", j.id], j) });
@@ -914,11 +962,24 @@ function Running({ job, video, worker }: { job: Job; video: Video; worker: boole
           queued && !worker
             ? "Le worker n'est pas lancé : démarre scripts\\dev.ps1 pour que le rendu commence."
             : queued && job.queue_ahead > 0
-              ? `${job.queue_ahead} rendu${job.queue_ahead > 1 ? "s" : ""} avant le tien : le worker les traite un par un (historique pour voir ou annuler).`
-              : "Tu peux changer d'onglet, le calcul continue."
+              ? `${job.queue_ahead} rendu${job.queue_ahead > 1 ? "s" : ""} avant celui-ci sur ${job.lane === "remote" ? "ZeroGPU" : job.lane === "cpu" ? "la voie d'assemblage" : "la carte graphique de ce PC"} : ordre et pause dans la file d'attente.`
+              : "Le calcul continue en arrière-plan : prépare un autre projet en attendant."
         }
         right={
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
+            <Button variant="ghost" size="md" icon={<ListOrdered className="size-4" />} onClick={onOpenQueue} title="Voir tous les rendus, changer leur ordre">
+              File
+            </Button>
+            {!reviewStep && (
+              <Button variant="secondary" size="md" icon={<UserRoundPlus className="size-4" />} onClick={onNextVideo} title="Nouveau projet avec les mêmes personnes et le même niveau, pendant que celui-ci calcule">
+                Vidéo suivante
+              </Button>
+            )}
+            {!reviewStep && (
+              <Button variant="ghost" size="md" icon={<Sparkle className="size-4" />} onClick={onNewSetup} title="Autres options sur ce même passage : le rendu en cours continue">
+                Variante
+              </Button>
+            )}
             {job.pausable && (
               <Button
                 variant="secondary"
@@ -1033,7 +1094,7 @@ function Running({ job, video, worker }: { job: Job; video: Video; worker: boole
   );
 }
 
-function Done({ job, video, onJob, onEditSegment, onNewVideo }: { job: Job } & Props) {
+function Done({ job, video, onJob, onEditSegment, onNewVideo, onNextVideo }: { job: Job } & Props) {
   const info = video.info!;
   const qc = useQueryClient();
   const [showConfetti] = useState(() => Date.now() / 1000 - job.created_at < 3600);
@@ -1102,8 +1163,11 @@ function Done({ job, video, onJob, onEditSegment, onNewVideo }: { job: Job } & P
             <Button variant="secondary" icon={<RotateCcw className="size-4" />} onClick={() => onJob(null)}>
               Relancer avec d'autres options
             </Button>
+            <Button variant="secondary" icon={<UserRoundPlus className="size-4" />} onClick={onNextVideo} title="Nouveau projet avec les mêmes personnes et le même niveau">
+              Mêmes personnes, autre vidéo
+            </Button>
             <Button variant="ghost" icon={<ArrowLeft className="size-4" />} onClick={onNewVideo}>
-              Nouvelle vidéo
+              Nouveau projet
             </Button>
           </div>
         </div>

@@ -16,7 +16,8 @@ from src.config import ROOT, load_config
 from src.hardware import engine_status
 from src.levels import FACE
 
-from . import routes_faces, routes_jobs, routes_models, routes_montages, routes_people, routes_settings, routes_videos
+from . import (routes_faces, routes_jobs, routes_models, routes_montages, routes_people, routes_projects, routes_queue,
+               routes_settings, routes_videos)
 
 WEB_DIST = ROOT / "app" / "web" / "dist"
 
@@ -45,6 +46,8 @@ app.include_router(routes_montages.router)
 app.include_router(routes_models.router)
 app.include_router(routes_people.router)
 app.include_router(routes_settings.router)
+app.include_router(routes_projects.router)
+app.include_router(routes_queue.router)
 
 
 @app.get("/api/system/metrics")

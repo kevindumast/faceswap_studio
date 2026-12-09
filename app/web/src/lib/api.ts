@@ -185,6 +185,52 @@ export type Job = {
   /** Rendu terminé qui garde de quoi être revu (journal image par image) : « Revoir les images ». */
   reviewable: boolean;
   created_at: number;
+  /** Projet qui a lancé le rendu (null : rendu d'avant les projets, ou projet supprimé). */
+  project_id: string | null;
+  /** Voie du worker : carte graphique de ce PC (une tâche à la fois), ZeroGPU, ou assemblage (en parallèle). */
+  lane: Lane;
+  /** File d'attente seulement : nom du projet. */
+  project_name?: string | null;
+};
+
+export type Lane = "gpu" | "remote" | "cpu";
+
+/** État de travail d'un projet (ce que l'assistant en 4 étapes a choisi). */
+export type ProjectState = {
+  step: number;
+  videoId: string | null;
+  selection: { start: number; end: number } | null;
+  faceSetId: string | null;
+  consent: boolean;
+  mappings: Mapping[];
+  level: Level;
+  jobId: string | null;
+  /** Projet dupliqué « autre vidéo » : les personnes sont gardées quand la nouvelle vidéo est prête. */
+  keepPeople?: boolean;
+};
+
+export type Project = {
+  id: string;
+  name: string;
+  state: Partial<ProjectState>;
+  archived: boolean;
+  created_at: number;
+  updated_at: number;
+  video_title: string | null;
+  poster_url: string | null;
+  thumb_url: string | null;
+  /** Rendus du projet par état (queued, running, done…). */
+  counts: Partial<Record<Job["status"], number>>;
+  renders: number;
+};
+
+export type QueueSnapshot = {
+  paused: boolean;
+  lanes: { id: Lane; label: string; running: string | null; queued: number }[];
+  items: Job[];
+  montages: Montage[];
+  counts: { running: number; queued: number; paused: number; review: number; montages: number };
+  now: number;
 };
 
 /**
@@ -506,11 +552,24 @@ export const api = {
   testZeroGPU: (kind: "faces" | "character" = "faces") =>
     request<ZeroGPUTest>("POST", `/api/settings/zerogpu/test${kind === "character" ? "?kind=character" : ""}`),
 
-  jobs: () => request<Job[]>("GET", "/api/jobs"),
+  jobs: (projectId?: string, limit = 30) =>
+    request<Job[]>("GET", `/api/jobs?limit=${limit}${projectId ? `&project_id=${projectId}` : ""}`),
+  projects: (archived = false) => request<Project[]>("GET", `/api/projects${archived ? "?archived=true" : ""}`),
+  project: (id: string) => request<Project>("GET", `/api/projects/${id}`),
+  createProject: (body: { name?: string; state?: Partial<ProjectState> } = {}) => request<Project>("POST", "/api/projects", body),
+  updateProject: (id: string, body: { name?: string; state?: Partial<ProjectState>; archived?: boolean }) =>
+    request<Project>("PATCH", `/api/projects/${id}`, body),
+  duplicateProject: (id: string, mode: "same" | "new_video") => request<Project>("POST", `/api/projects/${id}/duplicate`, { mode }),
+  deleteProject: (id: string) => request<{ ok: boolean }>("DELETE", `/api/projects/${id}`),
+  queue: () => request<QueueSnapshot>("GET", "/api/queue"),
+  pauseQueue: () => request<QueueSnapshot>("POST", "/api/queue/pause"),
+  resumeQueue: () => request<QueueSnapshot>("POST", "/api/queue/resume"),
+  moveJob: (job_id: string, where: "top" | "up" | "down" | "bottom") => request<QueueSnapshot>("POST", "/api/queue/move", { job_id, where }),
+  cancelQueued: () => request<QueueSnapshot>("POST", "/api/queue/cancel-queued"),
   job: (id: string) => request<Job>("GET", `/api/jobs/${id}`),
   wanProgress: (id: string) => request<WanProgress>("GET", `/api/jobs/${id}/wan`),
   systemMetrics: (since = 0) => request<SystemMetrics>("GET", `/api/system/metrics?since=${since}`),
-  createJob: (body: JobParams & { video_id: string; face_set_id: string; consent: boolean }) =>
+  createJob: (body: JobParams & { video_id: string; face_set_id: string; consent: boolean; project_id?: string | null }) =>
     request<Job>("POST", "/api/jobs", body),
   cancelJob: (id: string) => request<Job>("POST", `/api/jobs/${id}/cancel`),
   pauseJob: (id: string) => request<Job>("POST", `/api/jobs/${id}/pause`),
