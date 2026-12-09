@@ -294,7 +294,7 @@ def run_review_step(job: dict, step: str, source: Path, out: Path, progress) -> 
     now = time.time()
     params = {k: v for k, v in params.items() if k != "review_step"}
     # « Temps total » affiché = calcul du rendu + corrections + assemblage (pas le temps passé à vérifier).
-    db.update("jobs", job["id"], status="done", params=params, started_at=now - stats.seconds, finished_at=now,
+    _retry(db.update, "jobs", job["id"], status="done", params=params, started_at=now - stats.seconds, finished_at=now,
               sec_per_frame=stats.sec_per_frame, warnings=stats.warnings + review.warnings_of(plan),
               done=stats.frames, total=stats.frames)
 
@@ -363,12 +363,12 @@ def run_job(job: dict) -> None:
             (out / "swapped.mp4").unlink(missing_ok=True)   # sans journal, rien à revoir : inutile de le garder
         # swapped.mp4 et le journal restent (jusqu'au ménage automatique) : « Revoir les images » après coup.
         warnings = stats.warnings + (review.warnings_of(plan) if plan is not None else [])
-        db.update("jobs", job_id, status="done", finished_at=time.time(), sec_per_frame=stats.sec_per_frame,
+        _retry(db.update, "jobs", job_id, status="done", finished_at=time.time(), sec_per_frame=stats.sec_per_frame,
                   warnings=warnings, done=stats.frames, total=stats.frames)
         return
     (out / "swapped.mp4").unlink(missing_ok=True)
     remember_speed(level, engine, stats, len(mappings))
-    db.update("jobs", job_id, status="done", finished_at=time.time(), sec_per_frame=stats.sec_per_frame,
+    _retry(db.update, "jobs", job_id, status="done", finished_at=time.time(), sec_per_frame=stats.sec_per_frame,
               warnings=stats.warnings, done=stats.frames, total=stats.frames)
 
 
@@ -411,7 +411,10 @@ def main() -> None:
 
     def beat() -> None:   # signe de vie même pendant les étapes longues et muettes (démarrage de ComfyUI, modèles)
         while True:
-            db.set_meta("worker_heartbeat", str(time.time()))
+            try:
+                db.set_meta("worker_heartbeat", str(time.time()))
+            except Exception as exc:   # base occupée un instant : on réessaie, le signe de vie ne doit jamais s'arrêter
+                print(f"Signe de vie non enregistré ({exc}), nouvel essai…", flush=True)
             time.sleep(3)
 
     threading.Thread(target=beat, daemon=True).start()
@@ -444,22 +447,33 @@ def lane_loop(lane: str | None, stop: threading.Event | None = None) -> None:
             process(job, tag)
 
 
+def _retry(fn, *args, **kwargs) -> None:
+    """Écriture de fin de rendu : réessayée si la base est occupée un instant (un rendu fini ne doit pas rester « en cours »)."""
+    for attempt in range(10):
+        try:
+            return fn(*args, **kwargs)
+        except Exception:
+            if attempt == 9:
+                raise
+            time.sleep(1 + attempt)
+
+
 def process(job: dict, tag: str = "") -> None:
     try:
         run_job(job)
         print(f"{tag}✓ job {job['id']}", flush=True)
     except Cancelled:
-        db.update("jobs", job["id"], status="cancelled", finished_at=time.time())
+        _retry(db.update, "jobs", job["id"], status="cancelled", finished_at=time.time())
         print(f"{tag}× job {job['id']} annulé", flush=True)
     except Paused:
-        db.update("jobs", job["id"], status="paused")
+        _retry(db.update, "jobs", job["id"], status="paused")
         print(f"{tag}‖ job {job['id']} en pause", flush=True)
     except Exception as exc:
         traceback.print_exc()
         if job["params"].get("review_step"):   # la vérification reste possible : seule cette étape a échoué
-            back_to_review(job["id"], job["params"], error=str(exc)[:500])
+            _retry(back_to_review, job["id"], job["params"], error=str(exc)[:500])
         else:
-            db.update("jobs", job["id"], status="error", error=str(exc)[:500], finished_at=time.time())
+            _retry(db.update, "jobs", job["id"], status="error", error=str(exc)[:500], finished_at=time.time())
 
 if __name__ == "__main__":
     main()
