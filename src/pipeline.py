@@ -314,6 +314,7 @@ def _compute(frame: np.ndarray, active: list, threshold: float, smoothing: float
             tracker = entry[1] = TargetTracker(free[0].normed_embedding, threshold, smoothing)
         face = tracker.update(free, embed_once, refine)
         if face is not None:
+            face.target_identity = tracker.reference   # identité stable de l'acteur (face_engine.identity_weight)
             claimed.append(face)
             picks.append((face, entry))
     out = frame

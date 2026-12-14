@@ -156,3 +156,55 @@ def test_restorer_choice_picks_the_model_file(engine, tmp_path):
     engine(restorer="gpen_bfr_512")
     assert restore.restore_path() == tmp_path / "gpen_bfr_512.onnx"
     assert models.group_files("restore") == [tmp_path / "gpen_bfr_512.onnx"]
+
+
+def test_identity_weight_is_neutral_at_one_half_and_moves_away_from_the_actor():
+    rng = np.random.default_rng(3)
+    source, actor = rng.normal(size=512).astype(np.float32), rng.normal(size=512).astype(np.float32)
+    unit = source / np.linalg.norm(source)
+    assert np.allclose(face_engine.balance_identity(source, actor, 0.5), unit)
+    assert np.allclose(face_engine.balance_identity(source, None, 1.0), unit)
+    actor_unit = actor / np.linalg.norm(actor)
+    strong = face_engine.balance_identity(source, actor, 1.0).ravel()
+    assert np.allclose(strong, 1.35 * unit - 0.35 * actor_unit, atol=1e-6)   # comme FaceFusion
+    weak = face_engine.balance_identity(source, actor, 0.0).ravel()
+    cos = lambda a, b: float(np.dot(a, b) / np.linalg.norm(a) / np.linalg.norm(b))   # noqa: E731
+    assert cos(strong, actor) < cos(unit, actor) < cos(weak, actor)
+
+
+def test_identity_weight_is_validated(engine):
+    engine(identity_weight=1.5)
+    with pytest.raises(ValueError, match="identity_weight"):
+        face_engine.settings()
+
+
+def recording_swapper(path, size=256):
+    """« Swap » qui écrit la moyenne du vecteur source dans tout le visage : on lit ce que le modèle a reçu."""
+    target = helper.make_tensor_value_info("target", TensorProto.FLOAT, ["n", 3, size, size])
+    source = helper.make_tensor_value_info("source", TensorProto.FLOAT, ["n", 512])
+    out = helper.make_tensor_value_info("output", TensorProto.FLOAT, ["n", 3, size, size])
+    zero = helper.make_tensor("zero", TensorProto.FLOAT, [], [0.0])
+    nodes = [helper.make_node("ReduceMean", ["source"], ["m"], axes=[1], keepdims=1),
+             helper.make_node("Unsqueeze", ["m", "ax"], ["m4"]),
+             helper.make_node("Mul", ["target", "zero"], ["z"]),
+             helper.make_node("Add", ["z", "m4"], ["output"])]
+    axes = helper.make_tensor("ax", TensorProto.INT64, [2], [2, 3])
+    _save(helper.make_graph(nodes, "swap", [target, source], [out], initializer=[zero, axes]), path)
+
+
+def test_generate_uses_the_tracked_actor_identity_for_the_weight(engine, tmp_path):
+    recording_swapper(tmp_path / "hyperswap_1a_256.onnx")
+    frame, face = _face_frame()
+    source = np.zeros(512, np.float32)
+    source[:256] = 1.0                     # moyenne du vecteur unitaire : 1/(2·16) = 0,03125
+    actor = np.zeros(512, np.float32)
+    actor[256:] = 1.0                      # orthogonal, moyenne 0,03125 aussi
+    face.target_identity = -actor          # suivi : acteur de moyenne négative
+    read = {}
+    for weight in (0.5, 1.0):
+        engine(swapper="hyperswap_1a_256", pixel_boost=256, identity_weight=weight)
+        fake, _ = face_engine.generate(frame, face, SimpleNamespace(normed_embedding=source))
+        read[weight] = (fake.astype(np.float32).mean() / 255.0 - 0.5) / 0.5   # sortie hyperswap : [-1, 1]
+    unit_mean = 1.0 / 32
+    assert abs(read[0.5] - unit_mean) < 0.01
+    assert abs(read[1.0] - (1.35 * unit_mean + 0.35 * unit_mean)) < 0.01   # 1,35·source − 0,35·(−acteur)
