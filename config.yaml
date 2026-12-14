@@ -1,13 +1,17 @@
 # Configuration du pipeline et de l'appli. Tous les chemins sont relatifs à la racine du repo.
 
 # Moteur de calcul local :
-#   auto : la carte graphique si elle est installée (CUDA, puis DirectML), sinon le CPU  ← recommandé
+#   auto : la carte graphique si elle est installée (CUDA, puis DirectML, puis OpenVINO), sinon le CPU  ← recommandé
 #   cpu  : toujours disponible (paquet onnxruntime)
 #   dml  : carte graphique via DirectML, Windows, toutes marques (paquet onnxruntime-directml)
 #   cuda : carte NVIDIA via CUDA (paquet onnxruntime-gpu[cuda,cudnn]) ; carte choisie par cuda_device_id
+#   openvino : carte Intel (Arc) via OpenVINO (paquets onnxruntime-openvino + openvino) : à comparer à DirectML au banc
+#              (scripts\activer_gpu.ps1 -OpenVino) ; openvino_device (GPU, GPU.1…) et openvino_precision (FP32, FP16)
 # Passer ce PC sur la carte graphique : scripts\activer_gpu.ps1 (retour au CPU : scripts\activer_gpu.ps1 -Cpu)
 device: auto
 cuda_device_id: 0
+openvino_device: GPU
+openvino_precision: FP32
 
 # Profils de matériel : chaque PC choisit le sien dans l'appli (pastille du moteur → « Profil de ce PC »), choix
 # enregistré dans data/profil_moteur.txt (propre au PC). Sans choix : `profile` ci-dessous.
@@ -108,6 +112,7 @@ face_engine:
   restorer: codeformer         # option « netteté » : codeformer | gpen_bfr_512
   restore_blend: 1.0           # part du visage restauré (moins = moins de scintillement, ressemblance mieux gardée)
   landmarks: detector          # detector (5 points du détecteur) | hrffa (68 points : visage collé plus stable)
+  identity_weight: 0.5         # ressemblance : 0,5 = neutre ; jusqu'à 1 = traits de la personne accentués face à l'acteur
 
 # Niveaux de transformation. sec_per_frame = estimation CPU avant la première mesure sur ta machine.
 levels:

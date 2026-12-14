@@ -7,6 +7,12 @@ Exemple, sur l'extrait d'un rendu déjà fait (comparé au résultat de l'ancien
 Comparer les moteurs des niveaux 1 et 2 (profil « max ») sur un vrai passage :
   python scripts/bench_level.py --video data/jobs/<job>/cut.mp4 --start 10 --end 16 --person <personne> --level face --moteurs
 
+Régler le poids d'identité (face_engine.identity_weight, ressemblance) avec la config actuelle (profil « max ») :
+  python scripts/bench_level.py --video data/jobs/<job>/cut.mp4 --start 10 --end 16 --person <personne> --level face --ressemblance
+
+OpenVINO contre DirectML sur la carte Intel : un passage avec chaque moteur (scripts\activer_gpu.ps1 -OpenVino, puis
+sans option pour revenir à DirectML), le second avec --compare vers la vidéo du premier ; comparer s/image et l'image.
+
 --variant nom[:clé=valeur,clé=valeur] : un rendu avec la config actuelle, modifiée par ces clés (notation pointée).
 --compare nom=vidéo : une vidéo déjà rendue du même passage (même début que --video), découpée sur la même plage.
 
@@ -14,7 +20,8 @@ Sorties (dossier --out) : cote_a_cote.mp4, planche.jpg (visages zoomés, mêmes 
 Mesures, sur la peau détectée (BiSeNet) du visage principal de chaque image :
 - saut de teint : écart a/b (LAB) de la médiane de la peau d'une image à la suivante (moyenne et 95e centile) ;
 - gris-bleu : part des pixels de peau dont b ≤ 130 (neutre = 128 ; une peau est nettement au-dessus) ;
-- sans visage : images où aucun visage n'est trouvé ; s/image : temps de rendu.
+- sans visage : images où aucun visage n'est trouvé ; s/image : temps de rendu (moteur : cpu, dml, openvino…) ;
+- ressemblance : similarité ArcFace moyenne (cosinus) entre le visage rendu et la personne (plus haut = plus ressemblant).
 L'original sert de référence : ses valeurs sont le « bruit » naturel de la mesure.
 """
 from __future__ import annotations
@@ -34,8 +41,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from src import media, models, parsing  # noqa: E402
-from src.config import load_config  # noqa: E402
-from src.faces import detect_boxes, iou  # noqa: E402
+from src.config import accelerator, load_config  # noqa: E402
+from src.faces import detect_boxes, embed, iou  # noqa: E402
 from src.levels import FACE_TONE, HEAD, PersonAssets  # noqa: E402
 from src.pipeline import FaceMapping, RenderStats, reset_sessions, swap_segment  # noqa: E402
 
@@ -51,6 +58,8 @@ ENGINE_VARIANTS = [
     f"alphaface_256:face_engine.swapper=alphaface_256,face_engine.pixel_boost=256,{_FULL}",
     f"alphaface_512:face_engine.swapper=alphaface_256,face_engine.pixel_boost=512,{_FULL}",
 ]
+# --ressemblance : poids d'identité essayés avec la config actuelle (0,5 = neutre, d'origine).
+WEIGHT_VARIANTS = [f"poids_{w:.2f}:face_engine.identity_weight={w}" for w in (0.5, 0.65, 0.8, 1.0)]
 GREY_BLUE_B = 130
 
 
@@ -154,6 +163,26 @@ def skin_measures(frames: list[np.ndarray], boxes: list) -> dict:
     }
 
 
+def identity_measures(frames: list[np.ndarray], boxes: list, reference: np.ndarray) -> dict:
+    """Similarité ArcFace entre le visage suivi de chaque image et l'identité de la personne."""
+    ref = np.asarray(reference, np.float32).ravel()
+    ref = ref / max(float(np.linalg.norm(ref)), 1e-12)
+    sims = []
+    for frame, box in zip(frames, boxes):
+        if box is None:
+            continue
+        faces = detect_boxes(frame)
+        if not faces:
+            continue
+        face = max(faces, key=lambda f: iou(f.bbox, box))
+        if iou(face.bbox, box) < 0.3:
+            continue
+        embed(frame, face)
+        sims.append(float(np.dot(face.normed_embedding, ref)))
+    return {"ressemblance": round(float(np.mean(sims)), 3) if sims else None,
+            "ressemblance_min": round(float(np.min(sims)), 3) if sims else None}
+
+
 def label(img: np.ndarray, text: str) -> np.ndarray:
     out = img.copy()
     cv2.rectangle(out, (0, 0), (min(out.shape[1], 12 + 11 * len(text)), 28), (0, 0, 0), -1)
@@ -204,6 +233,8 @@ def main() -> None:
     ap.add_argument("--variant", action="append", default=[], help="nom[:clé=valeur,…] ; répétable")
     ap.add_argument("--moteurs", action="store_true",
                     help="ajoute les variantes du moteur des niveaux 1-2 (inswapper, HyperSwap, AlphaFace, XSeg, repères)")
+    ap.add_argument("--ressemblance", action="store_true",
+                    help=f"poids d'identité {', '.join(v.split(':')[0] for v in WEIGHT_VARIANTS)} avec la config actuelle")
     ap.add_argument("--restore", action="store_true", help="option « netteté » activée pour toutes les variantes")
     ap.add_argument("--compare", action="append", default=[], help="nom=vidéo déjà rendue du même passage ; répétable")
     ap.add_argument("--sheet", type=int, default=6, help="images sur la planche")
@@ -226,6 +257,8 @@ def main() -> None:
     variants = [parse_variant(v) for v in args.variant]
     if args.moteurs:
         variants += [parse_variant(v) for v in ENGINE_VARIANTS]
+    if args.ressemblance:
+        variants += [parse_variant(v) for v in WEIGHT_VARIANTS]
     for name, overrides in variants or [("actuel", {})]:
         apply_overrides(base, overrides)
         reset_sessions()                       # modèles de la variante précédente oubliés
@@ -238,7 +271,7 @@ def main() -> None:
         stats = swap_segment(clip, [FaceMapping(person)], args.level, out, restore=args.restore, stats=RenderStats())
         elapsed = time.perf_counter() - t0
         videos[name] = out
-        report[name] = {"reglages": overrides, "s_par_image": round(elapsed / max(1, stats.frames), 3),
+        report[name] = {"reglages": overrides, "moteur": accelerator(), "s_par_image": round(elapsed / max(1, stats.frames), 3),
                         "images_remplacees": stats.swapped, "images": stats.frames}
         print(f"{name} : {stats.swapped}/{stats.frames} images, {elapsed:.0f} s")
     apply_overrides(base, {})
@@ -248,7 +281,9 @@ def main() -> None:
     for name, seq in frames.items():
         if args.sans_mesures:
             break
-        report.setdefault(name, {}).update(skin_measures(seq, face_boxes(seq) if name != "original" else boxes))
+        seq_boxes = face_boxes(seq) if name != "original" else boxes
+        report.setdefault(name, {}).update(skin_measures(seq, seq_boxes))
+        report[name].update(identity_measures(seq, seq_boxes, person.source.normed_embedding))
         print(f"mesuré : {name}")
 
     side_by_side(frames, args.out / "cote_a_cote.mp4", info.fps_str, args.height)
@@ -256,7 +291,7 @@ def main() -> None:
     (args.out / "mesures.json").write_text(json.dumps({"images_planche": picks, "videos": report}, ensure_ascii=False,
                                                       indent=2), encoding="utf-8")
 
-    cols = ["saut_teint_moyen", "saut_teint_p95", "gris_bleu_pct", "gris_bleu_pire_image_pct", "sans_visage", "s_par_image"]
+    cols = ["ressemblance", "saut_teint_moyen", "saut_teint_p95", "gris_bleu_pct", "sans_visage", "s_par_image", "moteur"]
     print("\n" + f"{'vidéo':<22}" + "".join(f"{c:>26}" for c in cols))
     for name, r in report.items():
         print(f"{name:<22}" + "".join(f"{str(r.get(c, '')):>26}" for c in cols))

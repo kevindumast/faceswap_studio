@@ -7,7 +7,10 @@ Réglages (section `face_engine` de config.yaml, remplacée par celle du profil 
   un vrai visage 512 px au lieu d'un 256 px agrandi au recollage ;
 - occluder : XSeg (entraîné sur mains, verres, micros devant le visage) en plus de la segmentation BiSeNet ;
 - restorer / restore_blend : modèle de l'option « netteté » (CodeFormer ou GPEN 512) et part du visage restauré ;
-- landmarks : detector (5 points du détecteur, d'origine) ou hrffa (68 points, alignement plus stable).
+- landmarks : detector (5 points du détecteur, d'origine) ou hrffa (68 points, alignement plus stable) ;
+- identity_weight : poids de l'identité source (repris du « face swapper weight » de FaceFusion). 0,5 = neutre
+  (d'origine) ; au-dessus, l'identité envoyée au modèle est éloignée de celle de l'acteur (jusqu'à
+  source × 1,35 − acteur × 0,35 à 1), ce qui accentue les traits de la personne ; au-dessous, l'acteur reste plus présent.
 
 Valeurs par défaut = comportement d'origine (portable). Les modèles FaceFusion sont téléchargés depuis
 huggingface.co/facefusion (licence non commerciale, comme inswapper).
@@ -34,7 +37,9 @@ DEFAULTS = {
     # AlphaFace attend l'embedding ArcFace brut (non normalisé) ; la bibliothèque ne garde que l'embedding normalisé,
     # remis à l'échelle d'un embedding brut typique (w600k_r50 : norme ≈ 20-25 sur un visage net).
     "alphaface_embedding_scale": 22.0,
+    "identity_weight": 0.5,
 }
+NEUTRAL_WEIGHT = 0.5
 
 # Modèles de swap : taille native, famille (prétraitement), dépôt Hugging Face facefusion.
 SWAPPERS = {
@@ -76,6 +81,9 @@ def settings(cfg=None) -> dict:
         raise ValueError(f"face_engine.restorer inconnu : {out['restorer']}")
     if out["landmarks"] not in ("detector", *LANDMARKERS):
         raise ValueError(f"face_engine.landmarks inconnu : {out['landmarks']}")
+    out["identity_weight"] = float(out["identity_weight"])
+    if not 0.0 <= out["identity_weight"] <= 1.0:
+        raise ValueError(f"face_engine.identity_weight doit être entre 0 et 1 : {out['identity_weight']}")
     return out
 
 
@@ -143,10 +151,40 @@ def explode(tiles: np.ndarray, n: int) -> np.ndarray:
     return tiles.reshape(n, n, side, side, 3).transpose(2, 0, 3, 1, 4).reshape(side * n, side * n, 3)
 
 
-def source_vector(kind: str, normed: np.ndarray, s: dict) -> np.ndarray:
-    """Vecteur d'identité attendu par chaque famille de modèle."""
-    v = np.asarray(normed, np.float32).reshape(1, -1)
-    v = v / max(float(np.linalg.norm(v)), 1e-12)
+def _unit(v) -> np.ndarray:
+    v = np.asarray(v, np.float32).reshape(1, -1)
+    return v / max(float(np.linalg.norm(v)), 1e-12)
+
+
+def balance_identity(source: np.ndarray, target: np.ndarray | None, weight: float) -> np.ndarray:
+    """Identité source pondérée par celle de l'acteur (comme le « face swapper weight » de FaceFusion).
+
+    weight 0,5 → source seule ; 1 → source × 1,35 − acteur × 0,35 (traits de la personne accentués) ;
+    0 → source × 0,65 + acteur × 0,35. Pas de renormalisation : c'est ce que reçoivent les modèles dans FaceFusion.
+    """
+    v = _unit(source)
+    if target is None or weight == NEUTRAL_WEIGHT:
+        return v
+    w = float(np.interp(weight, [0.0, 1.0], [0.35, -0.35]))
+    return (v * (1.0 - w) + _unit(target) * w).astype(np.float32)
+
+
+def target_identity(frame: np.ndarray, target_face) -> np.ndarray:
+    """Identité de l'acteur remplacé : celle du suivi (stable d'une image à l'autre, donc sans scintillement),
+    sinon celle du visage de cette image (calculée au besoin)."""
+    ref = getattr(target_face, "target_identity", None)
+    if ref is not None:
+        return np.asarray(ref, np.float32)
+    if getattr(target_face, "normed_embedding", None) is None:
+        from .faces import embed
+
+        embed(frame, target_face)
+    return np.asarray(target_face.normed_embedding, np.float32)
+
+
+def source_vector(kind: str, normed: np.ndarray, s: dict, target: np.ndarray | None = None) -> np.ndarray:
+    """Vecteur d'identité attendu par chaque famille de modèle (`target` : identité de l'acteur, pour identity_weight)."""
+    v = balance_identity(normed, target, float(s.get("identity_weight", NEUTRAL_WEIGHT)))
     if kind == "inswapper":
         from .swap import swapper
 
@@ -192,7 +230,8 @@ def generate(frame: np.ndarray, target_face, source_face) -> tuple[np.ndarray, n
     s = settings()
     model = SWAPPERS[s["swapper"]]
     size, kind, boost = model["size"], model["kind"], s["pixel_boost"]
-    if kind == "inswapper" and boost == size:
+    weighted = s["identity_weight"] != NEUTRAL_WEIGHT
+    if kind == "inswapper" and boost == size and not weighted:
         from .swap import swapper   # chemin d'origine, inchangé
 
         with _lock:
@@ -206,7 +245,8 @@ def generate(frame: np.ndarray, target_face, source_face) -> tuple[np.ndarray, n
         sess = swapper().session
     else:
         sess = _session(s["swapper"])
-    source = source_vector(kind, source_face.normed_embedding, s)
+    target = target_identity(frame, target_face) if weighted else None
+    source = source_vector(kind, source_face.normed_embedding, s, target)
     with _lock:
         tiles = _run_tiles(sess, kind, implode(crop, n), source)
     return explode(tiles, n), M

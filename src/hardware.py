@@ -7,7 +7,7 @@ from functools import lru_cache
 
 from .config import DeviceUnavailable, accelerator
 
-LABELS = {"cpu": "CPU", "dml": "Carte graphique", "cuda": "Carte NVIDIA (CUDA)"}
+LABELS = {"cpu": "CPU", "dml": "Carte graphique", "cuda": "Carte NVIDIA (CUDA)", "openvino": "Carte Intel (OpenVINO)"}
 _VIRTUAL = ("mirror", "virtual", "basic display", "remote", "parsec", "meta")
 
 

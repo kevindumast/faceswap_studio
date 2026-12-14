@@ -49,3 +49,25 @@ def test_dml_single_keeps_everything_on_strongest_card(engine):
 def test_cuda_uses_configured_device(engine):
     cfg = engine(["CUDAExecutionProvider", "CPUExecutionProvider"], cuda_device_id=1)
     assert config.providers(cfg)[0] == ("CUDAExecutionProvider", {"device_id": 1})
+
+
+def test_openvino_runs_on_the_intel_card_with_a_compile_cache(engine, tmp_path):
+    cfg = engine(["OpenVINOExecutionProvider", "CPUExecutionProvider"], paths={"models": str(tmp_path)})
+    assert config.accelerator(cfg) == "openvino"
+    name, options = config.providers(cfg)[0]
+    assert name == "OpenVINOExecutionProvider"
+    assert options["device_type"] == "GPU" and options["precision"] == "FP32"
+    assert (tmp_path / "openvino_cache").is_dir() and options["cache_dir"] == str(tmp_path / "openvino_cache")
+    assert config.providers(cfg)[-1] == "CPUExecutionProvider"
+
+
+def test_openvino_device_and_precision_come_from_the_config(engine):
+    cfg = engine(["OpenVINOExecutionProvider", "CPUExecutionProvider"], device="openvino",
+                 openvino_device="GPU.1", openvino_precision="FP16")
+    options = config.providers(cfg)[0][1]
+    assert (options["device_type"], options["precision"]) == ("GPU.1", "FP16")
+
+
+def test_explicit_openvino_missing_names_the_script(engine):
+    with pytest.raises(config.DeviceUnavailable, match="onnxruntime-openvino"):
+        config.accelerator(engine(["DmlExecutionProvider", "CPUExecutionProvider"], device="openvino"))

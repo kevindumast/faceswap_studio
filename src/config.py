@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -82,8 +83,9 @@ def load_config() -> Config:
     return Config(cfg)
 
 
-_ACCELERATORS = {"cuda": "CUDAExecutionProvider", "dml": "DmlExecutionProvider"}
-_PACKAGES = {"cuda": "onnxruntime-gpu[cuda,cudnn]", "dml": "onnxruntime-directml"}
+_ACCELERATORS = {"cuda": "CUDAExecutionProvider", "dml": "DmlExecutionProvider", "openvino": "OpenVINOExecutionProvider"}
+_PACKAGES = {"cuda": "onnxruntime-gpu[cuda,cudnn]", "dml": "onnxruntime-directml",
+             "openvino": "onnxruntime-openvino openvino (scripts\\activer_gpu.ps1 -OpenVino)"}
 
 
 class DeviceUnavailable(RuntimeError):
@@ -93,7 +95,7 @@ class DeviceUnavailable(RuntimeError):
 def accelerator(cfg: Config | None = None) -> str:
     """Moteur effectif : cuda, dml ou cpu.
 
-    `device: auto` prend le meilleur disponible (CUDA, puis DirectML, puis CPU). Un moteur demandé explicitement
+    `device: auto` prend le meilleur disponible (CUDA, puis DirectML, puis OpenVINO, puis CPU). Un moteur demandé explicitement
     mais absent lève une erreur : jamais de bascule silencieuse vers un CPU dix fois plus lent.
     """
     import onnxruntime
@@ -119,6 +121,19 @@ def _preload_cuda() -> None:
         onnxruntime.preload_dlls()
 
 
+@lru_cache(maxsize=1)
+def _preload_openvino() -> None:
+    """Windows : les bibliothèques OpenVINO viennent du paquet « openvino », à ajouter au chemin des DLL."""
+    if sys.platform != "win32":
+        return
+    try:
+        from onnxruntime.tools import add_openvino_win_libs
+
+        add_openvino_win_libs.add_openvino_libs_to_path()
+    except Exception:  # noqa: BLE001 (paquet openvino absent : onnxruntime le signalera à la création de session)
+        pass
+
+
 def providers(cfg: Config | None = None, role: str = "swap") -> list:
     """Moteurs onnxruntime pour un modèle. role = "swap" (le plus lourd) ou "analysis" (détection, identité, segmentation).
 
@@ -140,4 +155,17 @@ def providers(cfg: Config | None = None, role: str = "swap") -> list:
         preference = "minimum_power" if split else "high_performance"
         return [("DmlExecutionProvider", {"performance_preference": preference, "device_filter": "gpu"}),
                 "CPUExecutionProvider"]
+    if acc == "openvino":
+        # Carte Intel (Arc) via OpenVINO : même réglage que FaceFusion (GPU, FP32). Les modèles compilés sont gardés
+        # dans models/openvino_cache : la compilation (lente) n'a lieu qu'au premier rendu.
+        _preload_openvino()
+        options = {"device_type": str(cfg.get("openvino_device", "GPU")),
+                   "precision": str(cfg.get("openvino_precision", "FP32"))}
+        try:
+            cache = cfg.path("models") / "openvino_cache"
+            cache.mkdir(parents=True, exist_ok=True)
+            options["cache_dir"] = str(cache)
+        except Exception:  # noqa: BLE001 (config de test sans chemins)
+            pass
+        return [("OpenVINOExecutionProvider", options), "CPUExecutionProvider"]
     return ["CPUExecutionProvider"]
