@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, type Box, type ImportResult, type PendingPhoto, type Person } from "../lib/api";
 import { RegionPicker } from "../steps/FacesStep";
 import { useChooseReference, useFraming } from "./PersonReference";
+import { PhoneSendButton } from "./PhoneSend";
 import { FRAMING_TEXT, PhotoViewer } from "./PhotoViewer";
 import { Button, Notice, cx } from "./ui";
 
@@ -140,7 +141,10 @@ export function LibraryDrawer({ open, onClose }: { open: boolean; onClose: () =>
                   }}
                 />
               </div>
-              {consent && <p className="text-[11px] text-faint">Ou colle une capture d'écran (Ctrl+V) directement ici.</p>}
+              <div className="flex items-center gap-3">
+                {consent ? <p className="flex-1 text-[11px] text-faint">Ou colle une capture d'écran (Ctrl+V) directement ici.</p> : <span className="flex-1" />}
+                <PhoneSendButton kind="photos" size="sm" />
+              </div>
               {lastImport && (
                 <p className="text-[12px] text-muted">
                   {lastImport.filter((r) => r.ok && !r.created).length} reconnue(s), {lastImport.filter((r) => r.ok && r.created).length} nouvelle(s),{" "}

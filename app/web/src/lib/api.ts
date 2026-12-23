@@ -474,6 +474,14 @@ export interface SystemMetrics {
   points: MetricPoint[];
 }
 
+export interface PhoneLink {
+  enabled: boolean;
+  running: boolean;
+  url: string | null;
+  qr: string | null;   // image PNG (data: URI) du lien
+  port: number;
+}
+
 export const api = {
   status: () => request<Status>("GET", "/api/status"),
   installModels: (group: string) => request<{ ready: boolean }>("POST", `/api/models/${group}/download`),
@@ -488,6 +496,11 @@ export const api = {
     return upload<Video>("/api/videos/upload", form, onProgress);
   },
   deleteVideo: (id: string) => request<{ ok: boolean }>("DELETE", `/api/videos/${id}`),
+  /** Envoi depuis le téléphone : lien du Wi-Fi et son QR code (null si le PC n'est sur aucun réseau). */
+  phoneLink: () => request<PhoneLink>("GET", "/api/phone"),
+  resetPhoneLink: () => request<PhoneLink>("POST", "/api/phone/reset"),
+  /** Lien et QR code du résultat d'un rendu, à ouvrir sur le téléphone pour l'y enregistrer. */
+  phoneJobLink: (jobId: string) => request<PhoneLink>("GET", `/api/phone/job/${jobId}`),
   facesAt: (id: string, t: number) => request<FramesFaces>("GET", `/api/videos/${id}/faces?t=${t.toFixed(3)}`),
 
   scan: (id: string, start: number, end: number) =>

@@ -216,6 +216,12 @@ zerogpu:
   free_quota_min: 5            # quota quotidien d'un compte gratuit
   pro_quota_min: 40            # quota quotidien d'un compte PRO (détecté avec le jeton Hugging Face)
 
+# Envoi depuis le téléphone (bouton « Depuis le téléphone ») : QR code à scanner, envoi par le Wi-Fi de la maison.
+# Seul ce petit serveur écoute sur le réseau local : il ne fait que recevoir, avec la clé du QR code.
+phone:
+  enabled: true
+  port: 8001
+
 server:
   host: 127.0.0.1
   port: 8000

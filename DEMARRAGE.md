@@ -42,6 +42,16 @@ Ouvre les 3 fenêtres et le navigateur. Si PowerShell refuse d'exécuter le scri
 powershell -ExecutionPolicy Bypass -File .\scripts\dev.ps1
 ```
 
+## Envoyer depuis l'iPhone
+
+AirDrop ne va que vers un Mac : à la place, bouton **Depuis le téléphone** (étape Vidéo, et bibliothèque de personnes
+pour les photos). Il affiche un QR code : l'appareil photo de l'iPhone l'ouvre dans Safari, on choisit la vidéo ou
+les photos, et elles arrivent dans l'appli. Le téléphone doit être sur le **même Wi-Fi** que le PC.
+
+Seul un petit serveur d'envoi écoute sur le Wi-Fi (port 8001, section `phone` de `config.yaml`) : il ne fait que
+recevoir, avec la clé du QR code. « Nouveau QR code » invalide les anciens liens. Si l'iPhone n'arrive pas à ouvrir
+la page : autoriser Python dans le pare-feu de Windows (fenêtre proposée au premier lancement de l'API).
+
 ## Carte graphique (plus rapide)
 
 Avec `device: auto` dans `config.yaml`, l'appli utilise **automatiquement la carte graphique** si elle est installée,

@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, type Status, type UrlInfo, type Video } from "../lib/api";
 import { duration } from "../lib/time";
 import { Button, Card, Notice, ProgressBar, SectionTitle, SegmentedControl, cx } from "../components/ui";
+import { PhoneSendButton } from "../components/PhoneSend";
 import { QualityBadge } from "../components/QualityBadge";
 
 type Props = { status?: Status; onReady: (v: Video) => void; keepPeople?: boolean };
@@ -68,15 +69,18 @@ export function VideoStep({ status, onReady, keepPeople }: Props) {
           </motion.div>
         ) : (
           <motion.div key="pick" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
-            <SegmentedControl
-              value={tab}
-              onChange={setTab}
-              className="mb-5 w-full max-w-md"
-              options={[
-                { value: "url", label: "Lien YouTube", icon: <Link2 className="size-4" /> },
-                { value: "file", label: "Fichier", icon: <UploadCloud className="size-4" /> },
-              ]}
-            />
+            <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center">
+              <SegmentedControl
+                value={tab}
+                onChange={setTab}
+                className="w-full max-w-md"
+                options={[
+                  { value: "url", label: "Lien YouTube", icon: <Link2 className="size-4" /> },
+                  { value: "file", label: "Fichier", icon: <UploadCloud className="size-4" /> },
+                ]}
+              />
+              <PhoneSendButton kind="video" onVideo={(v) => setPendingId(v.id)} />
+            </div>
             {pending.data?.status === "error" && (
               <Notice tone="danger" className="mb-5">
                 {pending.data.error}

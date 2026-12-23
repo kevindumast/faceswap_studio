@@ -20,6 +20,7 @@ dependencies = [
     "gradio_client",
     "huggingface_hub",
     "httpx",            # requêtes courtes vers le Space (zerogpu_client)
+    "segno",            # QR code de l'envoi depuis le téléphone
     "truststore",       # proxy d'entreprise : vérifie TLS avec les certificats de Windows
 ]
 
