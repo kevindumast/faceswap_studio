@@ -193,23 +193,93 @@ def paste(frame: np.ndarray, fake: np.ndarray, M: np.ndarray, mask: np.ndarray) 
 
 
 def swap_face(frame: np.ndarray, target_face, source_face, state: SwapState | None = None,
-             restore: bool = False) -> np.ndarray:
+              restore: bool = False) -> np.ndarray:
     """Remplace target_face (détecté dans frame) par l'identité source. Renvoie une nouvelle frame.
 
     `restore` : option « netteté » (CodeFormer) sur le visage généré, avant recollage — voir src/restore.py.
     """
+    return finish_face(frame, frame, generate_face(frame, target_face, source_face, restore), state)
+
+
+class Generated:
+    """Moitié « carte graphique » d'un remplacement (generate_face) : ne dépend que de l'image et du visage, pas des
+    images précédentes. Le rendu la calcule pour l'image suivante pendant que finish_face recolle la précédente."""
+    __slots__ = ("fake", "M", "base_M", "occlusion", "restore", "restored", "transfer")
+
+    def __init__(self, fake, M, base_M, occlusion, restore, restored, transfer=None):
+        self.fake, self.M, self.base_M, self.occlusion = fake, M, base_M, occlusion
+        self.restore, self.restored = restore, restored
+        self.transfer = transfer    # (paramètres,) du transfert de couleur, mesurés ici (segmentation : carte)
+
+
+def gpu_free_finish(restore: bool) -> bool:
+    """finish_face n'appelle pas la carte graphique : il peut tourner dans un autre fil que generate_face.
+    DirectML plante (segfault) si deux fils lancent des calculs en même temps ; seule la netteté en mode couleur
+    « median » (faite après le décalage de couleur, donc dans finish_face) l'empêche."""
+    rcfg = load_config().render
+    return not restore or _color_transfer_mode() or float(rcfg.get("swap_color_match", 1.0)) <= 0
+
+
+def _color_transfer_mode() -> bool:
+    rcfg = load_config().render
+    return float(rcfg.get("swap_color_match", 1.0)) > 0 and rcfg.get("swap_color_mode", "median") == "transfer"
+
+
+def _restore(fake: np.ndarray, M: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    from . import face_engine
+    from . import restore as _restore_mod
+
+    rcfg = load_config().render
+    n = fake.shape[0]
+    restored = _restore_mod.restore(fake, float(rcfg.get("restore_fidelity", 0.5)))
+    blend = float(face_engine.settings()["restore_blend"])
+    if blend < 1.0:   # part du visage restauré : moins de scintillement, ressemblance mieux gardée
+        up = cv2.resize(fake, restored.shape[:2][::-1], interpolation=cv2.INTER_CUBIC)
+        restored = cv2.addWeighted(restored, blend, up, 1.0 - blend, 0.0)
+    return restored, M * (restored.shape[0] / n)   # collage depuis un visage plus grand (même cadrage)
+
+
+def generate_face(frame: np.ndarray, target_face, source_face, restore: bool = False) -> Generated:
+    """Génération, netteté et segmentation du visage d'origine : tout ce qui passe par la carte graphique.
+
+    En mode couleur « median », le décalage de couleur se fait avant la netteté et dépend de l'image précédente :
+    la netteté reste alors dans finish_face."""
     from . import face_engine
 
     rcfg = load_config().render
     fake, M = face_engine.generate(frame, target_face, source_face)   # côté 128 (inswapper) à 512 (pixel boost)
     n = fake.shape[0]
+    base_M = M * (SIZE / n)             # espace aligné 128 (avant un éventuel agrandissement par la netteté)
+    restored = False
+    if restore and (_color_transfer_mode() or float(rcfg.get("swap_color_match", 1.0)) <= 0):
+        fake, M = _restore(fake, M)
+        restored = True
+    occlusion = None
+    if rcfg.get("occlusion_mask", True):
+        size = fake.shape[0] if restored or not restore else None
+        occlusion = occlusion_mask(frame, base_M, size or OCCLUSION_SIZE)
+    transfer = None
+    if _color_transfer_mode() and (restored or not restore):
+        n = fake.shape[0]
+        transfer = (color_transfer_params(fake, cv2.warpAffine(frame, M, (n, n), borderValue=0.0)),)
+    return Generated(fake, M, base_M, occlusion, restore, restored, transfer)
+
+
+def finish_face(frame: np.ndarray, original: np.ndarray, gen: Generated, state: SwapState | None = None) -> np.ndarray:
+    """Couleur, anti-scintillement, masque et recollage (processeur) du visage préparé par generate_face.
+
+    frame : image sur laquelle recoller (d'autres visages déjà remplacés) ; original : image d'origine, où la couleur
+    de la peau est mesurée."""
+    rcfg = load_config().render
+    fake, M = gen.fake, gen.M
+    n = fake.shape[0]
     strength = float(rcfg.get("swap_color_match", 1.0))
     transfer = rcfg.get("swap_color_mode", "median") == "transfer"
     if strength > 0 and not transfer:
         # Couleur mesurée dans l'espace aligné 128 (zones des joues et du nez définies à cette taille).
-        original = cv2.warpAffine(frame, M * (SIZE / n), (SIZE, SIZE), borderValue=0.0)
+        measured = cv2.warpAffine(original, M * (SIZE / n), (SIZE, SIZE), borderValue=0.0)
         small = fake if n == SIZE else cv2.resize(fake, (SIZE, SIZE), interpolation=cv2.INTER_AREA)
-        shift = color_shift(small, original)
+        shift = color_shift(small, measured)
         if state is not None:
             if shift is None:
                 shift = state.shift
@@ -219,23 +289,16 @@ def swap_face(frame: np.ndarray, target_face, source_face, state: SwapState | No
             state.shift = shift
         if shift is not None:
             fake = _shift_lab(fake, strength * shift, face_zone(n))
-    base_M = M * (SIZE / n)             # espace aligné 128 (avant un éventuel agrandissement par la netteté)
-    if restore:
-        from . import restore as _restore
-
-        restored = _restore.restore(fake, float(rcfg.get("restore_fidelity", 0.5)))
-        blend = float(face_engine.settings()["restore_blend"])
-        if blend < 1.0:   # part du visage restauré : moins de scintillement, ressemblance mieux gardée
-            up = cv2.resize(fake, restored.shape[:2][::-1], interpolation=cv2.INTER_CUBIC)
-            restored = cv2.addWeighted(restored, blend, up, 1.0 - blend, 0.0)
-        M = M * (restored.shape[0] / n)  # le collage se fait maintenant depuis un visage plus grand (même cadrage)
-        fake = restored
+    if gen.restore and not gen.restored:
+        fake, M = _restore(fake, M)
     if strength > 0 and transfer:
         # Après la netteté : les restaurateurs (GPEN, CodeFormer) ramènent la peau vers un teint « moyen » plus clair.
         # Mesuré à la taille finale (peau sans yeux ni bouche), lissé d'une image à l'autre.
-        n = fake.shape[0]
-        original = cv2.warpAffine(frame, M, (n, n), borderValue=0.0)
-        params = color_transfer_params(fake, original)
+        if gen.transfer is not None:
+            params = gen.transfer[0]
+        else:
+            n = fake.shape[0]
+            params = color_transfer_params(fake, cv2.warpAffine(original, M, (n, n), borderValue=0.0))
         if state is not None:
             if params is None:
                 params = state.shift
@@ -249,7 +312,9 @@ def swap_face(frame: np.ndarray, target_face, source_face, state: SwapState | No
     if temporal > 0 and state is not None:
         fake = temporal_blend(fake, state, temporal, float(rcfg.get("swap_temporal_sigma", 18.0)))
     mask = paste_mask(float(rcfg.get("swap_mask_erode", 0.1)), float(rcfg.get("swap_mask_blur", 0.02)), fake.shape[0])
-    occlusion = occlusion_mask(frame, base_M, fake.shape[0]) if rcfg.get("occlusion_mask", True) else None
+    occlusion = gen.occlusion
+    if occlusion is not None and occlusion.shape[0] != fake.shape[0]:
+        occlusion = cv2.resize(occlusion, (fake.shape[0],) * 2, interpolation=cv2.INTER_LINEAR)
     keep = float(rcfg.get("occlusion_smoothing", 0.0))
     if keep > 0 and state is not None:
         # Main devant le visage : la segmentation hésite d'une image à l'autre (un œil, le nez apparaissent puis

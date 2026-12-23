@@ -180,6 +180,7 @@ render:
   similarity_threshold: 0.28   # similarité cosinus minimale avec le visage cible
   smoothing: 0.6               # EMA des landmarks et de la boîte du visage (0 = aucun lissage, 0.9 = très lissé)
   swap_color_mode: median      # median = décalage plafonné ; transfer = moyennes et contrastes de la peau (profil max)
+  overlap_frames: true         # niveau 1 : image suivante préparée sur la carte pendant le recollage de la précédente
   swap_color_match: 1.0        # visage généré ramené sur la couleur du visage d'origine (0 = couleur brute d'inswapper)
   swap_color_smoothing: 0.8    # lissage de cette correction d'une image à l'autre
   swap_mask_erode: 0.1         # bord du visage collé : marge retirée (fraction du visage aligné)…
