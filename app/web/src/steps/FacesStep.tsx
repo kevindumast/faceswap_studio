@@ -27,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   api,
   type Box,
@@ -43,7 +44,7 @@ import {
   type Status,
   type Video,
 } from "../lib/api";
-import { faceIndex, mappingsEqual, reconcile, sameBox, styleAt, styleOf, type PersonStyle } from "../lib/people";
+import { faceIndex, mappingsEqual, minorFaces, reconcile, sameBox, styleAt, styleOf, type PersonStyle } from "../lib/people";
 import { timecode } from "../lib/time";
 import { LevelPicker } from "../components/LevelPicker";
 import { PhotoViewer } from "../components/PhotoViewer";
@@ -614,6 +615,8 @@ function TargetPanel({
   const [shownT, setShownT] = useState<number | null>(null); // image affichée ; null = meilleure image du visage sélectionné
   const [selecting, setSelecting] = useState(false);
   const [openMenu, setOpenMenu] = useState<number | null>(null);
+  const [showMinor, setShowMinor] = useState(false); // visages secondaires (public, arrière-plan) dépliés
+  const [imageMenu, setImageMenu] = useState<{ i: number; x: number; y: number } | null>(null); // choix ouvert sur l'image
   const [fresh, setFresh] = useState<Target[]>([]); // visages trouvés par la dernière analyse « Plus d'images »
   const scanKey = ["scan", video.id, selection.start, selection.end];
   const { data: scan, isFetching, error } = useQuery({
@@ -694,6 +697,12 @@ function TargetPanel({
     onMappings([...others, { ...assigned[0], person: assigned[1].person }, { ...assigned[1], person: assigned[0].person }]);
   };
   const auto = () => scan && onMappings(reconcile([], scan, persons));
+  // Visages principaux en tête (un visage associé à quelqu'un y reste toujours), les autres repliés à part.
+  const minor = scan ? minorFaces(scan) : new Set<number>();
+  const allIdx = scan ? scan.faces.map((_, i) => i) : [];
+  const mainIdx = allIdx.filter((i) => !minor.has(i) || !!personOf(i));
+  const minorIdx = allIdx.filter((i) => minor.has(i) && !personOf(i));
+  const boxVisible = (i: number) => showMinor || !minor.has(i) || !!personOf(i) || i === focus;
 
   const focused = scan?.faces[Math.min(focus, (scan?.faces.length ?? 1) - 1)];
   const frameTimes = scan ? Object.keys(scan.frames).map(Number).sort((a, b) => a - b) : [];
@@ -712,13 +721,23 @@ function TargetPanel({
         </h2>
         {scan && (
           <span className="text-[12px] text-muted">
-            {scan.faces.length} personne{scan.faces.length > 1 ? "s" : ""} · {scan.samples} images analysées
+            {mainIdx.length} visage{mainIdx.length > 1 ? "s" : ""}
+            {minorIdx.length ? ` (+ ${minorIdx.length} au loin)` : ""} · {scan.samples} images analysées
           </span>
         )}
       </div>
 
       <div className="relative overflow-hidden rounded-xl bg-black ring-1 ring-line" style={fitToScreen(video.info!.width, video.info!.height, 330)}>
-        {scan && frameT !== undefined && <PassageFrame scan={scan} frameT={frameT} persons={persons} personOf={personOf} onPick={(i) => (setFocus(i), setOpenMenu(i))} />}
+        {scan && frameT !== undefined && <PassageFrame scan={scan} frameT={frameT} persons={persons} personOf={personOf} visible={boxVisible} onPick={(i, x, y) => (setFocus(i), setOpenMenu(null), setImageMenu({ i, x, y }))} />}
+        {scan && imageMenu && (
+          <FacePickerMenu
+            at={imageMenu}
+            persons={persons}
+            current={personOf(imageMenu.i)}
+            onAssign={(person) => (assign(imageMenu.i, person), setImageMenu(null))}
+            onClose={() => setImageMenu(null)}
+          />
+        )}
         {selecting && scan && frameT !== undefined && (
           <RegionPicker aspect={video.info!.width / video.info!.height} busy={addFace.isPending} onPick={(box) => addFace.mutate({ t: frameT, box })} />
         )}
@@ -831,98 +850,113 @@ function TargetPanel({
               </Button>
             </div>
           </div>
-          <ul className="space-y-2">
-            {scan.faces.map((f, i) => {
-              const person = personOf(i);
-              const pr = persons.find((x) => x.id === person);
-              const st = styleOf(persons, person);
-              return (
-                <li
-                  key={i}
-                  onClick={() => focusFace(i)}
-                  className={cx("flex cursor-pointer items-center gap-3 rounded-xl bg-raised p-2 pr-2.5 ring-1 transition-colors", focus === i ? "ring-line-strong" : "ring-line")}
-                >
-                  <img src={f.crop} alt="" className="size-11 rounded-lg object-cover" />
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 text-[13px] font-medium">
-                      Visage {i + 1}
-                      {isFresh(f) && <span className="rounded-full bg-accent-soft px-1.5 text-[10px] font-medium text-accent ring-1 ring-accent/30">nouveau</span>}
-                      {f.manual && f.id && (
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            removeFace.mutate(f.id!);
-                          }}
-                          disabled={removeFace.isPending}
-                          aria-label={`Retirer le visage ${i + 1}`}
-                          title="Retirer ce visage ajouté à la main"
-                          className="text-faint transition-colors hover:text-danger"
-                        >
-                          <Trash2 className="size-3.5" />
-                        </button>
-                      )}
-                    </div>
-                    <div className="text-[12px] text-muted">
-                      {f.manual ? (
-                        "Ajouté à la main"
-                      ) : f.maybe_same !== null ? (
-                        <span className="text-warn">Vu 1 fois · sans doute le visage {f.maybe_same + 1} de profil</span>
-                      ) : (
-                        `vu sur ${f.seen}/${scan.samples} images`
-                      )}
-                    </div>
-                  </div>
-                  <ArrowRight className="ml-auto size-4 shrink-0 text-faint" />
-                  <div className="relative" onClick={(e) => e.stopPropagation()}>
-                    <button
-                      onClick={() => setOpenMenu(openMenu === i ? null : i)}
-                      aria-expanded={openMenu === i}
-                      className={cx(
-                        "flex h-11 min-w-44 items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] ring-1 transition-colors",
-                        pr ? "bg-bg ring-line-strong hover:ring-faint" : "border border-dashed border-line-strong bg-transparent text-muted ring-transparent hover:text-fg",
-                      )}
-                    >
-                      {pr ? (
-                        <>
-                          {pr.cover_url ? (
-                            <img src={pr.cover_url} alt="" className="size-7 rounded-full object-cover ring-2" style={{ ["--tw-ring-color" as string]: st.color }} />
-                          ) : (
-                            <PersonBadge style={st} size="md" />
-                          )}
-                          <span className="min-w-0 flex-1 truncate">{pr.name}</span>
-                        </>
-                      ) : (
-                        <span className="flex-1">{persons.length ? "Ne pas remplacer" : "Ajoute des personnes"}</span>
-                      )}
-                      <ChevronDown className="size-4 text-faint" />
-                    </button>
-                    <Menu open={openMenu === i} onClose={() => setOpenMenu(null)} align="right" className="w-64">
-                      <div className="px-2.5 pt-1 pb-1.5 text-[11px] font-medium tracking-wide text-faint uppercase">Remplacer le visage {i + 1} par</div>
-                      {persons.map((o, k) => (
-                        <MenuItem key={o.id} onClick={() => assign(i, o.id)} active={o.id === person}>
-                          {o.cover_url ? <img src={o.cover_url} alt="" className="size-6 rounded-full object-cover" /> : <PersonBadge style={styleAt(k)} />}
-                          <span className="min-w-0 flex-1 truncate">{o.name}</span>
-                          <PersonBadge style={styleAt(k)} />
-                        </MenuItem>
-                      ))}
-                      <div className="my-1 h-px bg-line" />
-                      <MenuItem onClick={() => assign(i, null)} active={person === null}>
-                        <span className="flex size-6 items-center justify-center rounded-full border border-dashed border-line-strong">
-                          <X className="size-3" />
-                        </span>
-                        Ne pas remplacer
-                      </MenuItem>
-                    </Menu>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
+          <ul className="space-y-2">{mainIdx.map((i) => faceRow(scan, i))}</ul>
+          {minorIdx.length > 0 && (
+            <div className="mt-3">
+              <button
+                onClick={() => setShowMinor(!showMinor)}
+                aria-expanded={showMinor}
+                className="flex w-full items-center gap-2 rounded-lg px-1 py-1.5 text-left text-[12px] text-muted transition-colors hover:text-fg"
+              >
+                <ChevronDown className={cx("size-4 transition-transform", showMinor ? "" : "-rotate-90")} />
+                {minorIdx.length} autre{minorIdx.length > 1 ? "s" : ""} visage{minorIdx.length > 1 ? "s" : ""} : petits, au loin ou de passage
+                <span className="text-faint">(public, arrière-plan)</span>
+              </button>
+              {showMinor && <ul className="mt-1 space-y-2">{minorIdx.map((i) => faceRow(scan, i))}</ul>}
+            </div>
+          )}
           {!persons.length && <p className="mt-3 text-[13px] text-muted">Ajoute des personnes à gauche : elles seront associées automatiquement aux visages trouvés.</p>}
         </div>
       )}
     </Card>
   );
+
+  function faceRow(scan: PassageScan, i: number) {
+    const f = scan.faces[i];
+    const person = personOf(i);
+    const pr = persons.find((x) => x.id === person);
+    const st = styleOf(persons, person);
+    return (
+      <li
+        key={i}
+        onClick={() => focusFace(i)}
+        className={cx("flex cursor-pointer items-center gap-3 rounded-xl bg-raised p-2 pr-2.5 ring-1 transition-colors", focus === i ? "ring-line-strong" : "ring-line")}
+      >
+        <img src={f.crop} alt="" className="size-11 rounded-lg object-cover" />
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 text-[13px] font-medium">
+            Visage {i + 1}
+            {isFresh(f) && <span className="rounded-full bg-accent-soft px-1.5 text-[10px] font-medium text-accent ring-1 ring-accent/30">nouveau</span>}
+            {f.manual && f.id && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  removeFace.mutate(f.id!);
+                }}
+                disabled={removeFace.isPending}
+                aria-label={`Retirer le visage ${i + 1}`}
+                title="Retirer ce visage ajouté à la main"
+                className="text-faint transition-colors hover:text-danger"
+              >
+                <Trash2 className="size-3.5" />
+              </button>
+            )}
+          </div>
+          <div className="text-[12px] text-muted">
+            {f.manual ? (
+              "Ajouté à la main"
+            ) : f.maybe_same !== null ? (
+              <span className="text-warn">Vu 1 fois · sans doute le visage {f.maybe_same + 1} de profil</span>
+            ) : (
+              `vu sur ${f.seen}/${scan.samples} images`
+            )}
+          </div>
+        </div>
+        <ArrowRight className="ml-auto size-4 shrink-0 text-faint" />
+        <div className="relative" onClick={(e) => e.stopPropagation()}>
+          <button
+            onClick={() => setOpenMenu(openMenu === i ? null : i)}
+            aria-expanded={openMenu === i}
+            className={cx(
+              "flex h-11 min-w-44 items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] ring-1 transition-colors",
+              pr ? "bg-bg ring-line-strong hover:ring-faint" : "border border-dashed border-line-strong bg-transparent text-muted ring-transparent hover:text-fg",
+            )}
+          >
+            {pr ? (
+              <>
+                {pr.cover_url ? (
+                  <img src={pr.cover_url} alt="" className="size-7 rounded-full object-cover ring-2" style={{ ["--tw-ring-color" as string]: st.color }} />
+                ) : (
+                  <PersonBadge style={st} size="md" />
+                )}
+                <span className="min-w-0 flex-1 truncate">{pr.name}</span>
+              </>
+            ) : (
+              <span className="flex-1">{persons.length ? "Ne pas remplacer" : "Ajoute des personnes"}</span>
+            )}
+            <ChevronDown className="size-4 text-faint" />
+          </button>
+          <Menu open={openMenu === i} onClose={() => setOpenMenu(null)} align="right" className="w-64">
+            <div className="px-2.5 pt-1 pb-1.5 text-[11px] font-medium tracking-wide text-faint uppercase">Remplacer le visage {i + 1} par</div>
+            {persons.map((o, k) => (
+              <MenuItem key={o.id} onClick={() => assign(i, o.id)} active={o.id === person}>
+                {o.cover_url ? <img src={o.cover_url} alt="" className="size-6 rounded-full object-cover" /> : <PersonBadge style={styleAt(k)} />}
+                <span className="min-w-0 flex-1 truncate">{o.name}</span>
+                <PersonBadge style={styleAt(k)} />
+              </MenuItem>
+            ))}
+            <div className="my-1 h-px bg-line" />
+            <MenuItem onClick={() => assign(i, null)} active={person === null}>
+              <span className="flex size-6 items-center justify-center rounded-full border border-dashed border-line-strong">
+                <X className="size-3" />
+              </span>
+              Ne pas remplacer
+            </MenuItem>
+          </Menu>
+        </div>
+      </li>
+    );
+  }
 }
 
 /**
@@ -934,17 +968,19 @@ function PassageFrame({
   frameT,
   persons,
   personOf,
+  visible,
   onPick,
 }: {
   scan: PassageScan;
   frameT: number;
   persons: Person[];
   personOf: (i: number) => string | null | undefined;
-  onPick: (i: number) => void;
+  visible: (i: number) => boolean; // cadres des visages secondaires masqués tant que leur liste est repliée
+  onPick: (i: number, x: number, y: number) => void; // x, y : endroit du clic (écran), pour y ouvrir le choix
 }) {
   const frame = scan.frames[frameT.toFixed(3)];
   const here = scan.faces.flatMap((f, i) =>
-    (f.seen_at ?? [{ t: f.t, box: f.box }]).filter((a) => Math.abs(a.t - frameT) < 0.001).map((a) => ({ i, box: a.box })),
+    !visible(i) ? [] : (f.seen_at ?? [{ t: f.t, box: f.box }]).filter((a) => Math.abs(a.t - frameT) < 0.001).map((a) => ({ i, box: a.box })),
   );
   return (
     <>
@@ -957,8 +993,9 @@ function PassageFrame({
         return (
           <button
             key={k}
-            onClick={() => onPick(i)}
-            aria-label={`Visage ${i + 1}`}
+            onClick={(e) => onPick(i, e.clientX, e.clientY)}
+            aria-label={`Visage ${i + 1} : choisir qui le remplace`}
+            title="Choisir qui remplace ce visage"
             className={cx("absolute rounded-lg transition-[background] duration-150 hover:bg-white/10", !color && "outline-2 outline-white/60 outline-dashed")}
             style={{
               left: `${x1 * 100}%`,
@@ -979,6 +1016,69 @@ function PassageFrame({
         );
       })}
     </>
+  );
+}
+
+/** Choix de la personne ouvert sur l'image, à l'endroit du clic. Posé sur la page (portail) : le cadre de l'image
+ *  coupe ce qui dépasse, et un visage du bord ou en bas de l'image ouvrirait un menu à moitié caché. */
+function FacePickerMenu({
+  at,
+  persons,
+  current,
+  onAssign,
+  onClose,
+}: {
+  at: { i: number; x: number; y: number };
+  persons: Person[];
+  current: string | null | undefined;
+  onAssign: (person: string | null) => void;
+  onClose: () => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState({ left: at.x, top: at.y + 8 });
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const { width, height } = el.getBoundingClientRect();
+    const below = at.y + 8 + height <= window.innerHeight - 8;
+    setPos({
+      left: Math.max(8, Math.min(at.x - width / 2, window.innerWidth - width - 8)),
+      top: below ? at.y + 8 : Math.max(8, at.y - 8 - height),
+    });
+  }, [at]);
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && onClose();
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const id = setTimeout(() => document.addEventListener("mousedown", onDown)); // pas le clic qui vient de l'ouvrir
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", onClose, true);
+    return () => {
+      clearTimeout(id);
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", onClose, true);
+    };
+  }, [onClose]);
+  return createPortal(
+    <div ref={ref} role="menu" className="fixed z-[80] w-64 rounded-xl bg-overlay p-1.5 shadow-[var(--shadow-float)] ring-1 ring-line-strong" style={pos}>
+      <div className="px-2.5 pt-1 pb-1.5 text-[11px] font-medium tracking-wide text-faint uppercase">Remplacer le visage {at.i + 1} par</div>
+      {persons.map((o, k) => (
+        <MenuItem key={o.id} onClick={() => onAssign(o.id)} active={o.id === current}>
+          {o.cover_url ? <img src={o.cover_url} alt="" className="size-6 rounded-full object-cover" /> : <PersonBadge style={styleAt(k)} />}
+          <span className="min-w-0 flex-1 truncate">{o.name}</span>
+          <PersonBadge style={styleAt(k)} />
+        </MenuItem>
+      ))}
+      {!persons.length && <div className="px-2.5 py-2 text-[12px] text-muted">Ajoute d'abord une personne à gauche.</div>}
+      <div className="my-1 h-px bg-line" />
+      <MenuItem onClick={() => onAssign(null)} active={current === null}>
+        <span className="flex size-6 items-center justify-center rounded-full border border-dashed border-line-strong">
+          <X className="size-3" />
+        </span>
+        Ne pas remplacer
+      </MenuItem>
+    </div>,
+    document.body,
   );
 }
 
