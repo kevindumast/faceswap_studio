@@ -44,6 +44,17 @@ class Strategy:
     def apply(self, frame: np.ndarray, face) -> np.ndarray:
         raise NotImplementedError
 
+    # Rendu en deux temps (voir pipeline.swap_segment) : `prepare_frame` ne dépend que de l'image et du visage (carte
+    # graphique), `finish_frame` garde la mémoire d'une image à l'autre (processeur) et recolle. Par défaut tout se
+    # fait dans finish_frame, et le rendu ne chevauche pas les images (`overlap` faux).
+    overlap = False
+
+    def prepare_frame(self, frame: np.ndarray, face):
+        return face
+
+    def finish_frame(self, frame: np.ndarray, original: np.ndarray, prepared) -> np.ndarray:
+        return self.apply(frame, prepared)
+
 
 class FaceStrategy(Strategy):
     """Niveau 1 : traits du visage (inswapper)."""
@@ -61,6 +72,24 @@ class FaceStrategy(Strategy):
 
         refine_kps(frame, face)   # déjà fait par le suivi au rendu ; utile à la vérification (review)
         return swap_face(frame, face, self.person.source, self.swap_state, restore=self.restore)
+
+    @property
+    def overlap(self) -> bool:
+        from .swap import gpu_free_finish
+
+        return gpu_free_finish(self.restore)
+
+    def prepare_frame(self, frame, face):
+        from .face_engine import refine_kps
+        from .swap import generate_face
+
+        refine_kps(frame, face)
+        return face, generate_face(frame, face, self.person.source, self.restore)
+
+    def finish_frame(self, frame, original, prepared):
+        from .swap import finish_face
+
+        return finish_face(frame, original, prepared[1], self.swap_state)
 
 
 class FaceToneStrategy(FaceStrategy):
@@ -82,6 +111,14 @@ class FaceToneStrategy(FaceStrategy):
         swapped = super().apply(frame, face)
         # Zone de peau et mesures sur l'image d'origine : BiSeNet n'est pas trompé par le visage généré.
         return self.matcher.apply(swapped, face, original=frame) if self.matcher else swapped
+
+    @property
+    def overlap(self) -> bool:
+        return self.matcher is None and super().overlap   # le teint passe par la segmentation (carte graphique)
+
+    def finish_frame(self, frame, original, prepared):
+        swapped = super().finish_frame(frame, original, prepared)
+        return self.matcher.apply(swapped, prepared[0], original=original) if self.matcher else swapped
 
 
 class HeadStrategy(Strategy):

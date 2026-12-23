@@ -289,9 +289,8 @@ def prepare_strategies(clip: Path, active: list, threshold: float) -> None:
         entry[2].prepare(samples[id(entry)])
 
 
-def _compute(frame: np.ndarray, active: list, threshold: float, smoothing: float) -> tuple[np.ndarray, list, list]:
-    """Détection, suivi et remplacement sur une image. Renvoie l'image, les (visage, association) remplacés et tous
-    les visages détectés."""
+def _track(frame: np.ndarray, active: list, threshold: float, smoothing: float) -> tuple[list, list]:
+    """Détection et suivi sur une image. Renvoie les (visage, association) à remplacer et tous les visages détectés."""
     faces = detect_boxes(frame)
 
     def embed_once(f):
@@ -316,10 +315,103 @@ def _compute(frame: np.ndarray, active: list, threshold: float, smoothing: float
         if face is not None:
             claimed.append(face)
             picks.append((face, entry))
+    return picks, faces
+
+
+def _prepare(frame: np.ndarray, active: list, threshold: float, smoothing: float) -> tuple[list, list, list]:
+    """Partie « carte graphique » d'une image : suivi, puis génération de chaque visage remplacé."""
+    picks, faces = _track(frame, active, threshold, smoothing)
+    # Une stratégie sans rendu en deux temps (tests, niveaux à venir) : tout dans la seconde partie.
+    prepared = [entry[2].prepare_frame(frame, face) if hasattr(entry[2], "prepare_frame") else face
+                for face, entry in picks]
+    return picks, faces, prepared
+
+
+def _finish(frame: np.ndarray, picks: list, prepared: list) -> np.ndarray:
+    """Partie « processeur » : couleur, lissage d'une image à l'autre et recollage, visage après visage."""
     out = frame
-    for face, entry in picks:
-        out = entry[2].apply(out, face)
-    return out, picks, faces
+    for (_, entry), prep in zip(picks, prepared):
+        strategy = entry[2]
+        out = strategy.finish_frame(out, frame, prep) if hasattr(strategy, "finish_frame") else strategy.apply(out, prep)
+    return out
+
+
+def _compute(frame: np.ndarray, active: list, threshold: float, smoothing: float) -> tuple[np.ndarray, list, list]:
+    """Détection, suivi et remplacement sur une image. Renvoie l'image, les (visage, association) remplacés et tous
+    les visages détectés."""
+    picks, faces, prepared = _prepare(frame, active, threshold, smoothing)
+    return _finish(frame, picks, prepared), picks, faces
+
+
+class _Finisher:
+    """Fin du traitement des images (processeur) dans un fil à part, dans l'ordre des images : pendant ce temps, la
+    carte graphique prépare l'image suivante. Les calculs ONNX et OpenCV libèrent le GIL : les deux avancent
+    vraiment ensemble.
+
+    Une tâche qui échoue sur une erreur de la carte (réinitialisée par Windows) est refaite, puis celles qui la
+    suivaient, dans l'ordre et sans fil, une fois les sessions recréées. Sans `threaded`, tout se fait sur place."""
+
+    def __init__(self, threaded: bool, depth: int = 2):
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.pool = ThreadPoolExecutor(1, thread_name_prefix="finish") if threaded else None
+        self.pending: deque = deque()
+        self.depth = depth
+        self.broken = False
+        self.gpu_resets = 0
+
+    def _run(self, job: Callable) -> bool:
+        if self.broken:
+            return False
+        try:
+            job()
+            return True
+        except Exception as exc:
+            if not _engine_failure(exc):
+                raise
+            self.broken = True
+            return False
+
+    def _redo(self, job: Callable) -> None:
+        try:
+            job()
+        except Exception as exc:
+            if not _engine_failure(exc):
+                raise
+            self.gpu_resets += 1
+            _after_gpu_reset(job)
+
+    def submit(self, job: Callable) -> None:
+        if self.pool is None:
+            self._redo(job)
+            return
+        self.pending.append((self.pool.submit(self._run, job), job))
+        while len(self.pending) > self.depth:
+            self._collect()
+
+    def _collect(self) -> None:
+        future, job = self.pending.popleft()
+        if future.result():
+            return
+        rest = list(self.pending)
+        self.pending.clear()
+        for f, _ in rest:   # sautées (le fil s'est arrêté à l'erreur) ; on attend qu'elles soient finies
+            f.result()
+        self.broken = False
+        self.gpu_resets += 1
+        _after_gpu_reset(job)
+        for _, j in rest:
+            self._redo(j)
+
+    def drain(self) -> None:
+        """Attend la fin de toutes les images envoyées."""
+        while self.pending:
+            self._collect()
+
+    def close(self) -> None:
+        if self.pool is not None:
+            self.pool.shutdown(wait=True, cancel_futures=True)
 
 
 def _engine_failure(exc: BaseException) -> bool:
@@ -424,11 +516,33 @@ def swap_segment(clip: Path, mappings: list[FaceMapping], level: str, out: Path,
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or round(info.duration * info.fps)
     every = int(rcfg.preview_every)
     duplicates = DuplicateDetector(float(rcfg.get("duplicate_block_diff", 4.0)))
-    last_out: np.ndarray | None = None
+    have_out = False
+    last: list = [None]   # dernière image recollée (fil de fin) : reprise telle quelle pour une copie
     gpu_resets = 0
     if plan is not None:
         plan.truncate(start_frame)
     writer = new_writer()
+    # Recouvrement carte graphique / processeur aux niveaux 1 et 2 (render.overlap_frames, oui par défaut).
+    finisher = _Finisher(bool(rcfg.get("overlap_frames", True)) and all(getattr(e[2], "overlap", False) for e in active))
+
+    def write_copy() -> None:
+        writer.write(last[0])
+        if plan is not None:
+            plan.add_duplicate()
+
+    def finish_job(frame, picks, faces, prepared, references, diff, show):
+        def job():
+            out = _finish(frame, picks, prepared)
+            if plan is not None:
+                plan.add(faces, [(face, e[4], e[2]) for face, e in picks], references, diff)
+            writer.write(out)
+            last[0] = out
+            if show:
+                k = min(1.0, 720 / min(out.shape[:2]))   # petit côté ≤ 720 : net aussi pour une vidéo verticale
+                small = out if k == 1 else cv2.resize(out, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+                _write_preview(preview, small)
+        return job
+
     try:
         i = start_frame
         for _ in range(start_frame):  # reprise : images déjà dans les morceaux précédents
@@ -438,51 +552,52 @@ def swap_segment(clip: Path, mappings: list[FaceMapping], level: str, out: Path,
             ok, frame = cap.read()
             if not ok:
                 break
-            if last_out is not None and duplicates.is_duplicate(frame):
+            if have_out and duplicates.is_duplicate(frame):
                 # Copie de l'image précédente : même résultat, sans refaire détection ni swap.
-                writer.write(last_out)
+                finisher.submit(write_copy)
                 stats.reused += 1
-                if plan is not None:
-                    plan.add_duplicate()
                 i += 1
             else:
-                if last_out is None:
+                if not have_out:
                     duplicates.is_duplicate(frame)  # mémorise la première image
                 try:
-                    frame, picks, faces = _compute(frame, active, threshold, smoothing)
+                    picks, faces, prepared = _prepare(frame, active, threshold, smoothing)
                 except Exception as exc:
                     if not _engine_failure(exc):
                         raise
                     # Carte graphique réinitialisée par Windows (calcul trop long, carte trop chaude) : sessions
                     # recréées, image refaite (3 essais). Au-delà, le rendu s'arrête (reprise possible ensuite).
+                    finisher.drain()
                     gpu_resets += 1
-                    frame, picks, faces = _after_gpu_reset(lambda f=frame: _compute(f, active, threshold, smoothing))
-                if plan is not None:
-                    references = {e[4]: e[1].reference for e in active if e[1] is not None}
-                    plan.add(faces, [(face, e[4], e[2]) for face, e in picks], references, duplicates.diff)
+                    picks, faces, prepared = _after_gpu_reset(
+                        lambda f=frame: _prepare(f, active, threshold, smoothing))
+                references = {e[4]: e[1].reference for e in active if e[1] is not None} if plan is not None else {}
                 for _, entry in picks:
                     entry[3] += 1
                 if picks:
                     stats.swapped += 1
-                writer.write(frame)
-                last_out = frame
                 i += 1
-                if preview is not None and (i == 1 or i % every == 0):
-                    k = min(1.0, 720 / min(frame.shape[:2]))   # petit côté ≤ 720 : net aussi pour une vidéo verticale
-                    small = frame if k == 1 else cv2.resize(frame, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
-                    _write_preview(preview, small)
+                show = preview is not None and (i == 1 or i % every == 0)
+                finisher.submit(finish_job(frame, picks, faces, prepared, references, duplicates.diff, show))
+                have_out = True
             if _tick(report, i, total):
                 paused = True
                 break
             if checkpoint is not None and time.perf_counter() - mark[0] >= roll_every:
+                finisher.drain()
                 save_chunk(writer, i)
                 writer = new_writer()
+        finisher.drain()
         stats.frames = i
     except BaseException:
+        with contextlib.suppress(BaseException):
+            finisher.drain()
         writer.abort()
         raise
     finally:
+        finisher.close()
         cap.release()
+    gpu_resets += finisher.gpu_resets
 
     if checkpoint is not None:
         save_chunk(writer, stats.frames)
