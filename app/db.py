@@ -105,12 +105,22 @@ _keepers_lock = threading.Lock()
 def _keep_open(path: str) -> None:
     """Connexion témoin, jamais utilisée, ouverte tant que le process vit. Sans elle, sous Windows, la dernière
     connexion fermée efface les fichiers WAL pendant qu'une autre voie du worker en ouvre une : « disk I/O error »
-    et écriture perdue. Tant qu'une connexion reste ouverte, les fichiers WAL ne sont jamais effacés."""
+    et écriture perdue. Tant qu'une connexion reste ouverte, les fichiers WAL ne sont jamais effacés.
+
+    Elle doit avoir lu la base au moins une fois : SQLite n'ouvre vraiment le fichier (et le verrou partagé sur le
+    journal WAL) qu'à la première requête. Une connexion seulement créée ne protégeait rien : journal effacé sous les
+    pieds du worker et de l'API, jusqu'à « database disk image is malformed » sur la table meta (signe de vie)."""
     if path in _keepers:
         return
     with _keepers_lock:
         if path not in _keepers:
-            _keepers[path] = sqlite3.connect(path, timeout=30, check_same_thread=False)
+            keeper = sqlite3.connect(path, timeout=30, check_same_thread=False)
+            # Lecture qui ouvre le fichier et le journal WAL pour de bon. Base neuve pas encore en WAL (avant init) :
+            # la connexion ne tiendrait rien, on réessaiera à la prochaine connexion.
+            if keeper.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                keeper.close()
+                return
+            _keepers[path] = keeper
 
 
 @contextmanager

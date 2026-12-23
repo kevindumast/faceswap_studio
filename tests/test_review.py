@@ -305,3 +305,20 @@ def test_removal_starts_again_from_the_original(sample_video, tmp_path, monkeypa
     ok, img = cap.read()
     cap.release()
     assert ok and img[110:190, 410:490].mean() > 245 and img[110:190, 110:190].mean() < 245
+
+
+@pytest.mark.parametrize("shift", [np.array([1.234, -2.0, 0.5], np.float32),   # mode median (profil portable)
+                                   np.arange(9, dtype=np.float32).reshape(3, 3) / 7])   # mode transfer (profil max)
+def test_plan_records_color_shift_of_any_shape(tmp_path, shift):
+    """Le mode de couleur « transfer » (profil max) garde une correction 3×3 : le plan doit l'enregistrer et la relire."""
+    import json
+    from types import SimpleNamespace
+
+    plan = _plan(tmp_path, [])
+    face = SimpleNamespace(bbox=np.array([10, 10, 60, 60], np.float32), kps=np.zeros((5, 2), np.float32),
+                           det_score=0.9, embedding=None)
+    strategy = SimpleNamespace(swap_state=SimpleNamespace(shift=shift))
+    plan.add([face], [(face, 0, strategy)], {}, None)
+    c = json.loads(json.dumps(plan.frames[-1]))["f"][0]["c"]
+    assert np.allclose(np.asarray(c, np.float32), shift, atol=0.01)
+    assert np.asarray(c).shape == shift.shape
