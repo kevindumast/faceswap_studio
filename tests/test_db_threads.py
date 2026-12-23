@@ -41,3 +41,18 @@ def test_concurrent_claims_and_updates():
     assert not errors
     assert sorted(claimed) == sorted(ids)                    # chaque rendu pris une fois, et une seule
     assert all(db.job_status(j) == "done" for j in ids)      # aucune écriture perdue
+
+
+def test_keeper_keeps_wal_files_between_connections():
+    """La connexion témoin tient vraiment le journal : après une écriture et la fermeture de sa connexion, les
+    fichiers WAL restent là (sinon une autre connexion qui les utilise au même moment abîme la base)."""
+    from pathlib import Path
+
+    from app import db
+
+    db.init()
+    db.set_meta("keeper_test", "1")
+    path = Path(str(db.db_path()))
+    assert Path(f"{path}-wal").exists() and Path(f"{path}-shm").exists()
+    with db.connect() as c:
+        assert c.execute("PRAGMA quick_check").fetchone()[0] == "ok"

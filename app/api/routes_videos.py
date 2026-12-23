@@ -116,6 +116,7 @@ def list_videos() -> list[dict]:
 
 @router.post("/upload")
 async def upload_video(file: UploadFile = File(...)) -> dict:
+    """Aussi appelée par l'envoi depuis le téléphone (app/api/phone.py)."""
     cfg = load_config()
     ext = Path(file.filename or "").suffix.lower()
     if ext not in cfg.upload.video_ext:

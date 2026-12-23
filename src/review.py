@@ -99,7 +99,7 @@ class FramePlan:
                 rec["r"] = [round(sims[best], 3), best]
             shift = _shift_of(strategy)
             if shift is not None:
-                rec["c"] = [round(float(v), 2) for v in shift]
+                rec["c"] = _shift_record(shift)
             records.append(rec)
         entry: dict = {"f": records}
         if diff is not None:
@@ -132,6 +132,12 @@ class FramePlan:
 def _shift_of(strategy) -> np.ndarray | None:
     state = getattr(strategy, "swap_state", None)
     return None if state is None else state.shift
+
+
+def _shift_record(shift: np.ndarray) -> list:
+    """Correction de couleur du visage collé, gardée telle quelle pour la reprise : 3 valeurs (mode median) ou
+    3×3 (mode transfer, profil max : moyennes et gains LAB). np.asarray la relit avec la même forme."""
+    return np.round(np.asarray(shift, np.float64), 2).tolist()
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -546,7 +552,7 @@ def recompute(clip: Path, swapped: Path, plan: FramePlan, make: Callable[[int], 
                         out = strategy.apply(out, _face(f))
                         shift = _shift_of(strategy)
                         if shift is not None:
-                            f["c"] = [round(float(v), 2) for v in shift]
+                            f["c"] = _shift_record(shift)
                     f.pop("n", None)
                 entry.pop("dirty", None)
                 entry.pop("orig", None)

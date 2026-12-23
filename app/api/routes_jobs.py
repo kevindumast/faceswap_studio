@@ -87,10 +87,10 @@ def check_level(level: str, use_gpu: bool, active_mappings: int, length: float =
                 engine: str = "space", resolution: str = "480p") -> None:
     """Refuse ce qui ne peut pas tourner, sans jamais basculer d'un moteur à l'autre à la place de l'utilisateur."""
     if level == CHARACTER and engine == "local":
-        check_character_local(active_mappings, length, resolution)
+        check_character_local(active_mappings, length, resolution, "Le niveau 4")
         return
     if level == HEAD and engine == "local":   # niveau 3 « tête par Wan » : même moteur local que le niveau 4
-        check_character_local(active_mappings, length, "720p")
+        check_character_local(active_mappings, length, "720p", "Le niveau 3 avec Wan")
         return
     if level == CHARACTER and resolution == "720p":
         raise HTTPException(422, "Le 720p n'existe qu'avec le moteur local du niveau 4 (profil « Pleine puissance »).")
@@ -120,7 +120,7 @@ def check_level(level: str, use_gpu: bool, active_mappings: int, length: float =
         raise HTTPException(422, "Les modèles de ce niveau ne sont pas installés (bouton « Installer » à l'étape Visages).")
 
 
-def check_character_local(active_mappings: int, length: float, resolution: str) -> None:
+def check_character_local(active_mappings: int, length: float, resolution: str, what: str = "Le niveau 4") -> None:
     """Niveau 4 sur ce PC (Wan dans ComfyUI) : pas de quota, mais long (≈ 15 min par seconde en 720p)."""
     from src import character_local
 
@@ -132,10 +132,11 @@ def check_character_local(active_mappings: int, length: float, resolution: str) 
     ccfg = load_config().get("levels", {}).get(CHARACTER, {})
     max_s = float((ccfg.get("local") or {}).get("max_s", 30))
     if length > max_s + 0.01:
-        raise HTTPException(422, f"Le niveau 4 sur ce PC est limité à {max_s:g} s d'extrait : raccourcis le passage.")
+        raise HTTPException(422, f"{what} sur ce PC est limité à {max_s:g} s d'extrait : raccourcis le passage.")
     max_people = int(ccfg.get("max_people", 2))
     if not 1 <= active_mappings <= max_people:
-        raise HTTPException(422, f"Le niveau 4 remplace 1 à {max_people} personnes par rendu (un passage chacune).")
+        hint = " Choisis LivePortrait (sans limite) ou passe les autres sur « Ne pas remplacer »." if what != "Le niveau 4" else ""
+        raise HTTPException(422, f"{what} remplace 1 à {max_people} personnes par rendu (un passage chacune).{hint}")
 
 
 _GENERATE_SEEN: dict[str, tuple[float, int]] = {}   # rendu sur ce PC : (heure, étapes faites) au début de la génération

@@ -43,9 +43,26 @@ export function faceIndex(scan: PassageScan, m: Target): number {
 /**
  * Réconcilie les associations avec les personnes trouvées dans le passage et celles choisies pour la vidéo :
  * - garde les choix encore valides (y compris « ne pas remplacer »), rattachés à la meilleure apparition du visage ;
- * - donne chaque personne pas encore utilisée au prochain visage libre, du plus présent au moins présent,
- *   en sautant les visages signalés comme doublon probable (profil flou d'un visage déjà listé).
+ * - donne chaque personne pas encore utilisée au prochain visage libre, du plus grand au plus petit,
+ *   en sautant les visages secondaires (minorFaces : public, arrière-plan, doublon probable).
  */
+/** Visages secondaires du passage : petits par rapport au plus grand (public, arrière-plan, icônes d'une capture
+ *  d'écran), vus une seule fois sans être grands, ou sans doute le profil d'un autre. Rangés à part dans la liste et
+ *  jamais associés par « Auto ». Un visage ajouté à la main n'est jamais secondaire. */
+export const MINOR_HEIGHT = 0.35; // moins de 35 % de la hauteur du plus grand visage
+export const MINOR_HEIGHT_ONCE = 0.6; // vu sur une seule image : moins de 60 %
+
+export function minorFaces(scan: PassageScan): Set<number> {
+  const tallest = Math.max(0, ...scan.faces.map((f) => f.height_px));
+  const minor = new Set<number>();
+  scan.faces.forEach((f, i) => {
+    if (f.manual || !tallest) return;
+    const rel = f.height_px / tallest;
+    if (f.maybe_same !== null || rel < MINOR_HEIGHT || (f.seen <= 1 && rel < MINOR_HEIGHT_ONCE)) minor.add(i);
+  });
+  return minor;
+}
+
 export function reconcile(mappings: Mapping[], scan: PassageScan, persons: Person[]): Mapping[] {
   const known = new Set(persons.map((p) => p.id));
   const kept: Mapping[] = [];
@@ -58,10 +75,16 @@ export function reconcile(mappings: Mapping[], scan: PassageScan, persons: Perso
   }
   const used = new Set(kept.map((m) => m.person));
   const free = persons.filter((p) => !used.has(p.id));
-  scan.faces.forEach((f, i) => {
-    if (takenFaces.has(i) || f.maybe_same !== null || !free.length) return;
-    kept.push({ t: f.t, box: f.box, person: free.shift()!.id });
-  });
+  // Les plus grands visages d'abord : ce sont les protagonistes (un petit visage vu partout est le public).
+  const minor = minorFaces(scan);
+  scan.faces
+    .map((f, i) => ({ f, i }))
+    .filter(({ i }) => !minor.has(i))
+    .sort((a, b) => b.f.height_px - a.f.height_px)
+    .forEach(({ f, i }) => {
+      if (takenFaces.has(i) || !free.length) return;
+      kept.push({ t: f.t, box: f.box, person: free.shift()!.id });
+    });
   return kept;
 }
 

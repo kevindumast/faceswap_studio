@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>{{TITLE}} · Faceswap Studio</title>
+<style>
+  :root { --bg:#0a0a0c; --card:#121215; --line:#2a2a2e; --fg:#ededf0; --muted:#a1a1aa; --accent:#c8ff3d; --ink:#0a0a0c; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.45 -apple-system, system-ui, sans-serif;
+         padding:max(16px, env(safe-area-inset-top)) 16px max(28px, env(safe-area-inset-bottom)); }
+  h1 { font-size:19px; margin:0 0 12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  video { display:block; width:100%; max-height:62vh; background:#000; border-radius:16px; }
+  .btn { display:flex; align-items:center; justify-content:center; gap:8px; width:100%; height:54px; margin-top:14px;
+         border-radius:14px; border:0; font:600 17px/1 inherit; background:var(--accent); color:var(--ink);
+         text-decoration:none; cursor:pointer; }
+  .btn.secondary { background:#26262a; color:var(--fg); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:14px 16px; margin-top:16px; }
+  .card h2 { font-size:14px; margin:0 0 6px; }
+  ol { margin:0; padding-left:20px; color:var(--muted); font-size:14px; }
+  li { margin:4px 0; } b { color:var(--fg); font-weight:600; }
+  #msg { color:var(--muted); font-size:13px; margin-top:8px; min-height:1em; }
+</style>
+</head>
+<body>
+  <h1>{{TITLE}}</h1>
+  <video id="v" controls playsinline preload="metadata"></video>
+  <button class="btn" id="share" hidden>Enregistrer ou partager</button>
+  <a class="btn" id="dl">Télécharger sur l'iPhone</a>
+  <div id="msg"></div>
+
+  <div class="card">
+    <h2>Pour la mettre dans Photos</h2>
+    <ol>
+      <li>Touche <b>Télécharger sur l'iPhone</b>, puis <b>Télécharger</b>.</li>
+      <li>Ouvre l'app <b>Fichiers</b> → <b>Téléchargements</b> (ou la flèche bleue en haut de Safari).</li>
+      <li>Touche la vidéo, puis <b>Partager</b> → <b>Enregistrer la vidéo</b>. De là, tu peux aussi l'envoyer en AirDrop.</li>
+    </ol>
+  </div>
+
+<script>
+const k = new URLSearchParams(location.search).get("k") || "";
+const src = location.pathname.replace(/\/$/, "") + "/video.mp4?k=" + encodeURIComponent(k);
+document.getElementById("v").src = src;
+document.getElementById("dl").href = src + "&download=1";
+document.getElementById("dl").setAttribute("download", "");
+
+// Feuille de partage d'iOS (Enregistrer la vidéo, AirDrop…) : seulement quand le navigateur l'autorise pour un fichier,
+// ce qui demande une page sécurisée (https). Sur le Wi-Fi en http, le téléchargement ci-dessus prend le relais.
+const share = document.getElementById("share");
+const probe = new File([new Blob([], { type: "video/mp4" })], "rendu.mp4", { type: "video/mp4" });
+if (window.isSecureContext && navigator.canShare && navigator.canShare({ files: [probe] })) {
+  share.hidden = false;
+  document.getElementById("dl").classList.add("secondary");
+  share.onclick = async () => {
+    const msg = document.getElementById("msg");
+    try {
+      msg.textContent = "Préparation de la vidéo…";
+      const blob = await (await fetch(src)).blob();
+      await navigator.share({ files: [new File([blob], document.title.split(" · ")[0] + ".mp4", { type: "video/mp4" })] });
+      msg.textContent = "";
+    } catch (e) {
+      msg.textContent = e.name === "AbortError" ? "" : "Partage impossible : utilise « Télécharger sur l'iPhone ».";
+    }
+  };
+}
+</script>
+</body>
+</html>

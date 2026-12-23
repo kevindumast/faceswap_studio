@@ -45,8 +45,24 @@ def parse(img_bgr: np.ndarray) -> np.ndarray:
     sess = _session()
     with _lock:
         logits = sess.run([sess.get_outputs()[0].name], {sess.get_inputs()[0].name: x})[0][0]
-    labels = logits.argmax(0).astype(np.uint8)
-    return cv2.resize(labels, (w, h), interpolation=cv2.INTER_NEAREST)
+    step = SIZE // h if h == w and h < SIZE and SIZE % h == 0 else 1
+    if step > 1:
+        # Image carrée de SIZE/k (256 aux niveaux 1-2) : la réduction au plus proche ne garderait qu'un pixel sur k.
+        # On ne calcule que ceux-là, même résultat, k² fois moins de travail.
+        return _argmax(logits[:, ::step, ::step])
+    return cv2.resize(_argmax(logits), (w, h), interpolation=cv2.INTER_NEAREST)
+
+
+def _argmax(logits: np.ndarray) -> np.ndarray:
+    """Classe de chaque pixel (C×H×W → H×W uint8), comme logits.argmax(0) (première classe en cas d'égalité),
+    mais classe par classe : numpy est lent à réduire sur le premier axe (~70 ms pour 19×512×512)."""
+    best = logits[0].copy()
+    labels = np.zeros(best.shape, np.uint8)
+    for c in range(1, logits.shape[0]):
+        higher = logits[c] > best
+        labels[higher] = c
+        np.maximum(best, logits[c], out=best)
+    return labels
 
 
 def mask(labels: np.ndarray, classes: tuple[int, ...]) -> np.ndarray:

@@ -6,6 +6,7 @@ import { ApiError, api, type Job, type JobParams, type Level, type Mapping, type
 import { levelInfo } from "../lib/levels";
 import { faceIndex, styleOf } from "../lib/people";
 import { Cockpit } from "../components/Cockpit";
+import { SendToPhoneButton } from "../components/PhoneSend";
 import { cappedFps, clockAt, duration, renderSpeed, seconds, timecode } from "../lib/time";
 import { Button, Card, Notice, ProgressBar, SectionTitle, SegmentedControl, Switch, cx } from "../components/ui";
 import { Compare } from "../components/Compare";
@@ -211,7 +212,9 @@ function Setup(p: Props) {
   const tooLong = isCharacter && len > maxCharacter + 0.01;
   const maxPeople = character?.max_people ?? 2;
   const people = Math.max(1, active.length);
-  const badCount = isCharacter && active.length > maxPeople;
+  // Niveau 3 par Wan : même moteur que le niveau 4, un passage par personne, même limite.
+  const badCount = (isCharacter || onHeadWan) && active.length > maxPeople;
+  const wanLevel = onHeadWan ? "Le niveau 3 avec Wan" : "Le niveau 4";
   const gpuConfigured = onLocal || (isCharacter ? !!character?.configured : !!p.status?.gpu.configured);
   const canReview = !isCharacter && !useGpu;
   const blockedByGpu = !!info.gpuOnly && !useGpu && !onLocal;
@@ -239,7 +242,8 @@ function Setup(p: Props) {
   const localSeconds = onLocal
     ? len * (localWan!.s_per_s[resolution as "480p" | "720p"] ?? 900) * (steps / 4) * people + facePassSeconds + 120
     : 0;
-  const headWanSeconds = onHeadWan ? len * (localWan!.s_per_s.head ?? 260) * 1.5 + 120 : 0;   // 6 étapes = 1,5 × 4
+  // 6 étapes = 1,5 × 4 ; un passage complet par personne remplacée.
+  const headWanSeconds = onHeadWan ? len * (localWan!.s_per_s.head ?? 260) * 1.5 * people + 120 : 0;
   const estimate = onHeadWan
     ? headWanSeconds + (output === "full" ? fullExtra : 0)
     : onLocal
@@ -552,8 +556,15 @@ function Setup(p: Props) {
               </p>
               {headWan && (
                 <Notice tone="warn" className="mt-3">
-                  Sur ce PC, c'est long : ≈ {duration(headWanSeconds)} pour ce passage (≈ 6 min par seconde de vidéo). Les rendus lancés
+                  Sur ce PC, c'est long : ≈ {duration(headWanSeconds)} pour ce passage (≈ 6 min par seconde de vidéo
+                  {people > 1 ? `, et par personne : ${people} passages l'un après l'autre` : ""}). Les rendus lancés
                   s'enchaînent la nuit et reprennent tout seuls si la carte décroche. Mise en veille de Windows sur « Jamais ».
+                </Notice>
+              )}
+              {headWan && badCount && (
+                <Notice tone="warn" className="mt-3">
+                  Avec Wan, le niveau 3 remplace au plus {maxPeople} personnes par rendu ({active.length} choisies). Choisis
+                  LivePortrait ci-dessus (sans limite), ou passe les autres sur « Ne pas remplacer » à l'étape Visages.
                 </Notice>
               )}
             </div>
@@ -595,7 +606,12 @@ function Setup(p: Props) {
                 </div>
                 <div className="font-mono text-lg tabular">≈ {duration(estimate)}</div>
                 <div className="mt-0.5 font-mono text-[11px] text-faint tabular" title="Images du passage × secondes par image (mesurée sur ta machine) × visages remplacés">
-                  {onLocal ? (
+                  {onHeadWan ? (
+                    <>
+                      {len.toFixed(1).replace(".", ",")} s × {Math.round(localWan!.s_per_s.head ?? 260)} s par seconde × 1,5 (6 étapes, Wan sur ce PC)
+                      {people > 1 ? ` × ${people} personnes` : ""} + ~2 min de démarrage et de recollage
+                    </>
+                  ) : onLocal ? (
                     <>
                       {len.toFixed(1).replace(".", ",")} s × {Math.round(localWan!.s_per_s[resolution as "480p" | "720p"] ?? 900)} s par seconde ({resolution}, sur ce PC)
                       {steps !== 4 ? ` × ${steps}/4 étapes` : ""}
@@ -624,7 +640,7 @@ function Setup(p: Props) {
                   size="lg"
                   loading={launch.isPending && launch.variables === "watch"}
                   disabled={!active.length || blockedByGpu || tooLong || badCount || launch.isPending}
-                  title={blockedByGpu ? "Ce niveau nécessite l'option GPU" : tooLong ? "Passage trop long pour le niveau 4" : badCount ? `${maxPeople} personnes au plus au niveau 4` : undefined}
+                  title={blockedByGpu ? "Ce niveau nécessite l'option GPU" : tooLong ? "Passage trop long pour le niveau 4" : badCount ? `${wanLevel} : ${maxPeople} personnes au plus` : undefined}
                   onClick={() => launch.mutate("watch")}
                   icon={<Wand2 className="size-4" />}
                 >
@@ -1123,11 +1139,14 @@ function Done({ job, video, onJob, onEditSegment, onNewVideo, onNextVideo }: { j
         }
         subtitle="Fais glisser le rideau pour comparer avant / après."
         right={
-          <a href={`${job.result_url}?download=1`} download>
-            <Button variant="primary" size="lg" icon={<Download className="size-4" />}>
-              Télécharger le MP4
-            </Button>
-          </a>
+          <div className="flex flex-wrap items-center gap-2">
+            <SendToPhoneButton jobId={job.id} />
+            <a href={`${job.result_url}?download=1`} download>
+              <Button variant="primary" size="lg" icon={<Download className="size-4" />}>
+                Télécharger le MP4
+              </Button>
+            </a>
+          </div>
         }
       />
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
