@@ -1,6 +1,7 @@
 """Recollage maison du visage généré : zone couverte, masque doux, couleur ramenée sur celle du visage d'origine."""
 import cv2
 import numpy as np
+import pytest
 
 from src import swap
 
@@ -76,3 +77,28 @@ def test_occlusion_mask_off_without_segmentation(monkeypatch):
 
     monkeypatch.setattr(parsing, "_session", missing)
     assert swap.occlusion_mask(np.zeros((64, 64, 3), np.uint8), np.eye(2, 3, dtype=np.float32), 128) is None
+
+
+@pytest.mark.parametrize("size", [256, 128, 300, 512, 700])
+def test_parse_labels_identical_to_full_argmax(size, monkeypatch):
+    """Segmentation accélérée (classe par classe, pixels utiles seulement) : exactement la carte d'avant."""
+    from src import parsing
+
+    rng = np.random.default_rng(size)
+    logits = rng.standard_normal((19, parsing.SIZE, parsing.SIZE)).astype(np.float32)
+    logits[4, :20, :20] = logits[2, :20, :20]   # égalités : la première classe gagne, comme argmax
+
+    class Session:
+        def get_outputs(self):
+            return [type("O", (), {"name": "out"})()]
+
+        def get_inputs(self):
+            return [type("I", (), {"name": "in"})()]
+
+        def run(self, *_):
+            return [logits[None]]
+
+    monkeypatch.setattr(parsing, "_session", lambda: Session())
+    got = parsing.parse(np.zeros((size, size, 3), np.uint8))
+    want = cv2.resize(logits.argmax(0).astype(np.uint8), (size, size), interpolation=cv2.INTER_NEAREST)
+    assert np.array_equal(got, want)
